@@ -1,0 +1,258 @@
+import Darwin
+import Foundation
+
+public struct LibraryInfo: Codable, Sendable {
+    public let schemaVersion: Int
+    public let libraryId: UUID
+    public let libraryName: String
+}
+
+public enum Disk {
+    static let fm = FileManager.default
+    static func node(_ url: URL) throws -> stat? {
+        var value = stat()
+        if lstat(url.path, &value) == 0 { return value }
+        if errno == ENOENT { return nil }
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+    static func directory(_ url: URL, create: Bool = false) throws {
+        if let st = try node(url) {
+            guard st.st_mode & S_IFMT == S_IFDIR else { throw CarryError("目录被链接或其他文件占用：\(url.lastPathComponent)") }
+        } else if create {
+            try fm.createDirectory(at: url, withIntermediateDirectories: false)
+        } else {
+            throw CarryError("找不到目录：\(url.lastPathComponent)")
+        }
+    }
+    static func regular(_ url: URL, managed: Bool = false) throws {
+        if let st = try node(url), st.st_mode & S_IFMT != S_IFREG || (managed && st.st_nlink != 1) {
+            throw CarryError("文件路径不安全：\(url.lastPathComponent)")
+        }
+    }
+    public static func components(_ path: String) throws -> [String] {
+        if path.isEmpty { return [] }
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard parts.allSatisfy({ !$0.isEmpty && !$0.hasPrefix(".") && !$0.contains("\0") && !isPackage($0) }) else {
+            throw CarryError("请选择图库内的普通目录。")
+        }
+        return parts
+    }
+    static func isPackage(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return [
+            ".photoslibrary", ".photolibrary", ".app", ".bundle", ".framework", ".backupbundle", ".sparsebundle",
+            ".backupdb", ".library", ".pkg",
+        ].contains { lower.hasSuffix($0) }
+    }
+    static func child(_ root: URL, _ path: String, leaf: Bool = false, createDirs: Bool = false) throws -> URL {
+        var url = root
+        let parts = try components(path)
+        for (i, part) in parts.enumerated() {
+            url.appendPathComponent(part)
+            if leaf && i == parts.count - 1 { try regular(url) } else { try directory(url, create: createDirs) }
+        }
+        return url
+    }
+    static func publishExclusive(_ source: URL, to dest: URL) throws {
+        if renamex_np(source.path, dest.path, UInt32(RENAME_EXCL)) == 0 { return }
+        let reason = errno
+        guard [ENOTSUP, EINVAL, ENOSYS, EPERM].contains(reason) else {
+            throw POSIXError(POSIXErrorCode(rawValue: reason) ?? .EIO)
+        }
+        let sourceFD = open(source.path, O_RDONLY | O_NOFOLLOW)
+        guard sourceFD >= 0 else { throw POSIXError(.EIO) }
+        defer { close(sourceFD) }
+        let fd = open(dest.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        guard fcopyfile(sourceFD, fd, nil, copyfile_flags_t(COPYFILE_DATA)) == 0, fsync(fd) == 0 else {
+            throw CarryError("导出时连接中断。已创建的目标文件将保留，重试时会校验完整性。")
+        }
+    }
+    static func data<T: Encodable>(_ value: T) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        return try encoder.encode(value)
+    }
+}
+
+public final class Catalog: @unchecked Sendable {
+    public let root: URL
+    public let info: LibraryInfo
+    public let readOnly: Bool
+    public let transient: Bool
+    let db: Database
+    let management: URL
+    private let scopedURL: URL
+    private let scoped: Bool
+    public enum Access { case openOrCreate, existingReadOnly }
+
+    public init(root selected: URL, access: Access = .openOrCreate) throws {
+        scopedURL = selected
+        scoped = selected.startAccessingSecurityScopedResource()
+        root = selected.resolvingSymlinksInPath().standardizedFileURL
+        management = root.appendingPathComponent(".photocarry", isDirectory: true)
+        var completed = false
+        let scopeStarted = scoped
+        defer { if !completed && scopeStarted { selected.stopAccessingSecurityScopedResource() } }
+        try Disk.directory(root)
+        guard !Disk.isPackage(root.lastPathComponent),
+            !root.pathComponents.contains(where: { $0.lowercased() == ".photocarry" || Disk.isPackage($0) })
+        else { throw CarryError("请选择普通照片目录。") }
+        let marker = management.appendingPathComponent("library.json")
+        let dbURL = management.appendingPathComponent("catalog.sqlite")
+        let fm = Disk.fm
+        if try Disk.node(management) != nil {
+            try Disk.directory(management)
+            try Disk.regular(marker, managed: true)
+            guard let data = try? Data(contentsOf: marker),
+                let found = try? JSONDecoder().decode(LibraryInfo.self, from: data), found.schemaVersion == 1
+            else {
+                throw CarryError("已有 .photocarry 目录无法识别。请选择正确的图库根目录。")
+            }
+            info = found
+            for file in ["catalog.sqlite", "catalog.sqlite-journal", "catalog.sqlite-wal", "catalog.sqlite-shm"] {
+                try Disk.regular(management.appendingPathComponent(file), managed: true)
+            }
+            guard try Disk.node(dbURL) != nil else { throw CarryError("缺少 catalog.sqlite。请从该图库的备份恢复索引。") }
+            let needsReadOnly =
+                access == .existingReadOnly || !fm.isWritableFile(atPath: dbURL.path)
+                || !fm.isWritableFile(atPath: management.path)
+            transient = false
+            if !needsReadOnly, let writable = try? Database(dbURL.path) {
+                db = writable
+                readOnly = false
+            } else {
+                db = try Database(dbURL.path, readOnly: true)
+                readOnly = true
+            }
+            let markerID = try db.run("SELECT value FROM settings WHERE key='libraryId'").first?.first?.string
+            guard markerID == found.libraryId.uuidString, try db.run("PRAGMA user_version").first?.first?.integer == 1
+            else {
+                throw CarryError("索引与图库标识或版本不符。")
+            }
+        } else {
+            guard access == .openOrCreate else { throw CarryError("此目录尚未建立 PhotoCarry 索引。") }
+            info = LibraryInfo(schemaVersion: 1, libraryId: UUID(), libraryName: root.lastPathComponent)
+            readOnly = !fm.isWritableFile(atPath: root.path)
+            transient = readOnly
+            if transient {
+                db = try Database(":memory:")
+            } else {
+                // mkdir claims this exact name exclusively on APFS and exFAT. The marker is the final commit.
+                guard mkdir(management.path, 0o700) == 0 else { throw CarryError("图库目录正被使用或无法创建，请重新打开。") }
+                db = try Database(dbURL.path)
+                try Self.initialize(db, info: info)
+                try Disk.data(info).write(to: marker, options: .withoutOverwriting)
+            }
+            if transient { try Self.initialize(db, info: info) }
+        }
+        if !readOnly || transient { try db.script("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;") }
+        completed = true
+    }
+    deinit { if scoped { scopedURL.stopAccessingSecurityScopedResource() } }
+    private static func initialize(_ db: Database, info: LibraryInfo) throws {
+        try db.transaction {
+            try db.script(schema)
+            try db.run("INSERT INTO settings VALUES('libraryId',?)", [.text(info.libraryId.uuidString)])
+        }
+    }
+    public static func openSelected(_ url: URL) throws -> Catalog {
+        #if os(iOS)
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            var outcome: Result<Catalog, Error>?
+            var providerError: NSError?
+            if FileManager.default.isWritableFile(atPath: url.path) {
+                NSFileCoordinator().coordinate(writingItemAt: url, options: .forMerging, error: &providerError) {
+                    coordinated in
+                    outcome = Result { try Catalog(root: coordinated) }
+                }
+            } else {
+                NSFileCoordinator().coordinate(readingItemAt: url, options: .withoutChanges, error: &providerError) {
+                    coordinated in
+                    outcome = Result { try Catalog(root: coordinated) }
+                }
+            }
+            if let providerError { throw providerError }
+            guard let outcome else { throw CarryError("文件提供方未返回可用目录。") }
+            return try outcome.get()
+        #else
+            return try Catalog(root: url)
+        #endif
+    }
+    public func checkConnection() throws {
+        try Disk.directory(root)
+        if transient { return }
+        let file = management.appendingPathComponent("library.json")
+        try Disk.directory(management)
+        try Disk.regular(file, managed: true)
+        guard let found = try? JSONDecoder().decode(LibraryInfo.self, from: Data(contentsOf: file)),
+            found.libraryId == info.libraryId
+        else {
+            throw CarryError("图库已断开或硬盘已更换。请重新连接并打开图库。")
+        }
+    }
+    func requireWrite() throws {
+        guard !readOnly else { throw CarryError("该图库以只读方式打开。") }
+        try checkConnection()
+    }
+    public func sourceURL(_ path: String) throws -> URL { try Disk.child(root, path, leaf: true) }
+    func managedDir(_ name: String, create: Bool = true) throws -> URL {
+        guard ["backups", "exports", "thumbnails", "staging"].contains(name) else { throw CarryError("未知的管理目录。") }
+        try checkConnection()
+        let url = management.appendingPathComponent(name)
+        try Disk.directory(url, create: create && !readOnly)
+        return url
+    }
+    public func backup() throws -> URL {
+        try requireWrite()
+        let out = try managedDir("backups").appendingPathComponent("catalog-\(UUID().uuidString).sqlite")
+        try db.snapshot(to: out)
+        return out
+    }
+    public func integrity() throws -> String { try db.run("PRAGMA quick_check").first?.first?.string ?? "" }
+    static let schema = """
+        PRAGMA user_version=1;
+        CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE folders(path TEXT PRIMARY KEY,parent TEXT NOT NULL,name TEXT NOT NULL,seen TEXT NOT NULL);
+        CREATE INDEX folder_parent ON folders(parent,name,path);
+        CREATE TABLE assets(id TEXT PRIMARY KEY,path TEXT NOT NULL,folder TEXT NOT NULL,name TEXT NOT NULL,stem TEXT NOT NULL,
+          kind TEXT NOT NULL,size INTEGER NOT NULL,mtime REAL NOT NULL,inode TEXT NOT NULL,seen TEXT NOT NULL,
+          taken REAL NOT NULL,month TEXT GENERATED ALWAYS AS (strftime('%Y-%m',taken,'unixepoch')) STORED,lat REAL,lon REAL,live TEXT NOT NULL DEFAULT '',owner TEXT,missing INTEGER NOT NULL DEFAULT 0);
+        CREATE UNIQUE INDEX asset_path ON assets(path);
+        CREATE INDEX asset_folder ON assets(folder,stem);
+        CREATE INDEX asset_size_time ON assets(size,mtime);
+        CREATE INDEX asset_inode ON assets(inode);
+        CREATE INDEX asset_pair ON assets(folder,live);
+        CREATE INDEX asset_owner ON assets(owner);
+        CREATE INDEX asset_timeline ON assets(taken DESC,path) WHERE owner IS NULL AND kind!='sidecar' AND missing=0;
+        CREATE INDEX asset_month ON assets(month DESC) WHERE owner IS NULL AND kind!='sidecar' AND missing=0;
+        CREATE INDEX asset_video ON assets(taken DESC,path) WHERE owner IS NULL AND kind='video' AND missing=0;
+        CREATE INDEX asset_missing ON assets(taken DESC,path) WHERE owner IS NULL AND kind!='sidecar' AND missing=1;
+        CREATE INDEX asset_name ON assets(name COLLATE NOCASE,path) WHERE owner IS NULL AND kind!='sidecar' AND missing=0;
+        CREATE INDEX asset_folder_timeline ON assets(folder,taken DESC,path) WHERE owner IS NULL AND kind!='sidecar' AND missing=0;
+        CREATE TABLE flags(id TEXT PRIMARY KEY,favorite INTEGER NOT NULL DEFAULT 0,review TEXT NOT NULL DEFAULT '');
+        CREATE INDEX flags_favorite ON flags(favorite,id);
+        CREATE INDEX flags_review ON flags(review,id);
+        CREATE TABLE history(seq INTEGER PRIMARY KEY AUTOINCREMENT,op TEXT NOT NULL,id TEXT NOT NULL,favorite INTEGER NOT NULL,review TEXT NOT NULL);
+        CREATE INDEX history_op ON history(op);
+        CREATE TABLE scan_queue(path TEXT PRIMARY KEY,priority INTEGER NOT NULL DEFAULT 0);
+        CREATE INDEX scan_priority ON scan_queue(priority DESC);
+        CREATE TABLE identity_hints(id TEXT PRIMARY KEY,size INTEGER NOT NULL,mtime REAL NOT NULL,sample TEXT NOT NULL);
+        CREATE INDEX hint_stamp ON identity_hints(size,mtime);
+        CREATE TABLE collection_links(path TEXT NOT NULL,folder INTEGER NOT NULL,device TEXT NOT NULL,local TEXT NOT NULL,cloud TEXT NOT NULL,PRIMARY KEY(path,folder,device));
+        CREATE TABLE known_parts(id TEXT PRIMARY KEY,owner TEXT NOT NULL);
+        CREATE TABLE scan_job(run TEXT PRIMARY KEY,processed INTEGER NOT NULL DEFAULT 0,failed INTEGER NOT NULL DEFAULT 0,force INTEGER NOT NULL DEFAULT 0,scope TEXT NOT NULL DEFAULT '[]');
+        CREATE TABLE photos_links(id TEXT NOT NULL,device TEXT NOT NULL,local TEXT NOT NULL,cloud TEXT NOT NULL DEFAULT '',signature TEXT NOT NULL,
+          PRIMARY KEY(id,device),UNIQUE(device,local));
+        CREATE TABLE albums(path TEXT PRIMARY KEY);
+        CREATE TABLE memberships(album TEXT NOT NULL,asset TEXT NOT NULL,PRIMARY KEY(album,asset));
+        CREATE INDEX membership_asset ON memberships(asset);
+        CREATE TABLE export_jobs(device TEXT NOT NULL,local TEXT NOT NULL,resource TEXT NOT NULL,path TEXT NOT NULL,hash TEXT NOT NULL DEFAULT '',originalName TEXT NOT NULL,
+          PRIMARY KEY(device,local,resource));
+        CREATE INDEX export_path ON export_jobs(path);
+        CREATE TABLE prefs(scope TEXT PRIMARY KEY,value TEXT NOT NULL);
+        """
+}
