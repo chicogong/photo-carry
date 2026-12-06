@@ -21,59 +21,31 @@ struct GalleryView: View {
     #endif
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(model.title).font(.system(size: 29, weight: .semibold)).lineLimit(1)
-                    Text(
-                        !model.countReady
-                            ? "正在统计…"
-                            : model.selection.shelf == .pending
-                                ? "\(model.total) 项 · \(ByteCountFormatter.string(fromByteCount:model.pendingBytes,countStyle:.file)) · 原件保存在原位"
-                                : "\(model.total.formatted()) 个项目"
-                    ).font(.subheadline).foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                #if !os(macOS)
+                    Text(model.title).font(.headline).lineLimit(1)
+                #endif
+                Text(!model.countReady || (model.checkingLinks && model.total == 0) ? "正在读取…"
+                    : model.checkingLinks ? "已读取 \(model.total.formatted()) 项…" : "\(model.total.formatted()) 个项目").foregroundStyle(.secondary).monospacedDigit()
+                if model.selection.shelf == .pending, model.countReady {
+                    Text(ByteCountFormatter.string(fromByteCount: model.pendingBytes, countStyle: .file)).foregroundStyle(.secondary)
                 }
-                Spacer()
-                options
-            }.padding(.horizontal, 18).padding(.vertical, 13)
-            HStack {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("搜索文件名或路径", text: $model.findText).textFieldStyle(.plain).onChange(of: model.findText) {
-                    _, v in model.search(v)
-                }
-                if !model.findText.isEmpty {
-                    Button {
-                        model.findText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                    }.buttonStyle(.plain)
-                }
-                Divider().frame(height: 15)
-                Button {
-                    showTimeline.toggle()
-                } label: {
-                    Label(model.selection.month.isEmpty ? "时间线" : model.selection.month, systemImage: "calendar")
-                }.buttonStyle(.borderless).fixedSize().popover(isPresented: $showTimeline) {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Button("所有月份") { chooseMonth("") }
-                            if let months {
-                                ForEach(months, id: \.self) { month in Button(month) { chooseMonth(month) } }
-                            } else {
-                                ProgressView().controlSize(.small)
-                            }
-                        }.buttonStyle(.borderless).padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                    }.frame(width: 150, height: 220).task {
-                        months = nil
-                        guard let cat = model.catalog else { return }
-                        let scope = model.selection
-                        if let result = try? await offMain({ try cat.months(scope) }), !Task.isCancelled {
-                            months = result
-                        }
+                Spacer(minLength: 4)
+                #if os(macOS)
+                    if [.favorites,.pending].contains(model.selection.shelf) {
+                        Button { model.showReviewFolder(model.selection.shelf) } label: {
+                            Label("在 Finder 中打开", systemImage: "folder")
+                        }.help("打开磁盘上的“" + model.selection.shelf.title + "”文件夹")
+                    } else {
+                        Button { model.showFolder(model.selection.folder) } label: {
+                            Label("在 Finder 中打开", systemImage: "folder")
+                        }.help("在 Finder 中打开当前位置")
                     }
-                }
-            }.padding(.horizontal, 10).padding(.vertical, 7).background(
-                .quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 9)
-            ).padding(.horizontal, 18).padding(.bottom, 10)
+                #else
+                    timeline
+                    options
+                #endif
+            }.font(.subheadline).padding(.horizontal, 12).padding(.vertical, 8)
             if model.selection.shelf == .pending {
                 HStack {
                     Button("恢复全部标记") { restorePrompt = true }.disabled(model.total == 0 || !model.canEdit)
@@ -176,7 +148,18 @@ struct GalleryView: View {
                     }.disabled(model.offset + model.pageSize >= model.total)
                 }
             }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 15).padding(.vertical, 8)
-        }.background(.background).confirmationDialog("恢复所有待删除标记？", isPresented: $restorePrompt) {
+        }.background(.background)
+        .searchable(text: $model.findText, prompt: "搜索文件名或路径")
+        .onChange(of: model.findText) { _, text in model.search(text) }
+        #if os(macOS)
+        .toolbar {
+            if model.viewed == nil {
+                ToolbarItem { timeline }
+                ToolbarItem { options }
+            }
+        }
+        #endif
+        .confirmationDialog("恢复所有待删除标记？", isPresented: $restorePrompt) {
             Button("恢复全部") {
                 model.writeAction { cat in
                     try cat.restorePending()
@@ -186,15 +169,40 @@ struct GalleryView: View {
         }
     }
     @ViewBuilder private var emptyState: some View {
-        if model.loadingPage {
-            ProgressView("正在打开这一页…").frame(maxWidth: .infinity, maxHeight: .infinity)
+        if model.loadingPage || model.checkingLinks {
+            ProgressView(model.checkingLinks ? "正在读取文件夹里的媒体捷径…" : "正在打开这一页…").frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ContentUnavailableView(
                 model.findText.isEmpty
                     ? (model.scanning && !model.readingMetadata && model.selection.shelf == .all
                         ? "此处暂未收录媒体" : "这里还没有媒体") : "未找到匹配的媒体", systemImage: model.selection.shelf.symbol,
-                description: Text(model.selection.shelf == .pending ? "整理时按 D 或上滑，标记的项目会出现在这里。" : "可切换文件夹、调整筛选或刷新索引。"))
+                description: Text(model.selection.shelf == .pending ? "整理时按 D 或上滑可标记项目。" : model.selection.shelf == .favorites ? "在预览中点爱心或按 F 加入收藏。" : "可以在 Finder 中查看原目录，或清除搜索和月份筛选。"))
         }
+    }
+    private var timeline: some View {
+        Button {
+                    showTimeline.toggle()
+                } label: {
+                    Label(model.selection.month.isEmpty ? "时间线" : model.selection.month, systemImage: "calendar")
+                }.buttonStyle(.borderless).fixedSize().popover(isPresented: $showTimeline) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Button("所有月份") { chooseMonth("") }
+                            if let months {
+                                ForEach(months, id: \.self) { month in Button(month) { chooseMonth(month) } }
+                            } else {
+                                ProgressView().controlSize(.small)
+                            }
+                        }.buttonStyle(.borderless).padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                    }.frame(width: 150, height: 220).task {
+                        months = nil
+                        guard let cat = model.catalog else { return }
+                        let scope = model.selection
+                        if let result = try? await offMain({ try cat.months(scope) }), !Task.isCancelled {
+                            months = result
+                        }
+                    }
+                }
     }
     private func chooseMonth(_ month: String) {
         model.selection.month = month
@@ -238,6 +246,7 @@ struct GalleryView: View {
             Button("备份索引与整理记录") { model.writeAction { cat in "已备份至 backups/" + (try cat.backup()).lastPathComponent } }
                 .disabled(!model.canEdit)
             #if os(macOS)
+                Button("在 Finder 中打开图库根目录") { model.showFolder(nil) }
                 Button("在 Finder 中显示管理目录") {
                     if let root = model.catalog?.root {
                         NSWorkspace.shared.open(root.appendingPathComponent(".photocarry"))

@@ -10,20 +10,27 @@ import UniformTypeIdentifiers
     import UIKit
 #endif
 
-private let accent = Color(red: 0.13, green: 0.46, blue: 0.42)
+private let accent = Color.accentColor
 struct ShellView: View {
     @ObservedObject var model: LibraryModel
     @Environment(\.scenePhase) private var phase
+    @ViewState private var dropTarget = false
     var body: some View {
         ZStack {
             if model.catalog == nil {
-                WelcomeView(model: model)
+                if model.opening { ProgressView("正在打开图库…").frame(maxWidth: .infinity, maxHeight: .infinity) }
+                else { WelcomeView(model: model) }
             } else {
                 #if os(macOS)
                     NavigationSplitView {
-                        SidePanel(model: model).navigationSplitViewColumnWidth(min: 185, ideal: 215, max: 310)
+                        SidePanel(model: model).navigationSplitViewColumnWidth(min: 180, ideal: 235, max: 380)
                     } detail: {
-                        GalleryView(model: model)
+                        ZStack {
+                            GalleryView(model: model).allowsHitTesting(model.viewed == nil).accessibilityHidden(model.viewed != nil)
+                            if let item = model.viewed, let cat = model.catalog {
+                                Viewer(model: model, item: item, catalog: cat)
+                            }
+                        }.clipped().navigationTitle(model.viewed?.name ?? model.title)
                     }
                 #else
                     TabView(selection: $model.mobileTab) {
@@ -39,14 +46,28 @@ struct ShellView: View {
                     }
                 #endif
             }
-            if let item = model.viewed, let cat = model.catalog {
-                Viewer(model: model, item: item, catalog: cat).transition(.identity).zIndex(2)
+            #if !os(macOS)
+                if let item = model.viewed, let cat = model.catalog { Viewer(model: model, item: item, catalog: cat) }
+            #endif
+        }
+        .onDrop(of: [.fileURL], isTargeted: $dropTarget) { providers in
+            guard providers.count == 1, let file = providers.first else { return false }
+            file.loadObject(ofClass: NSURL.self) { object, _ in
+                guard let url = object as? URL else { return }
+                Task { @MainActor in _ = model.openDroppedDirectory([url]) }
             }
-        }.tint(accent)
+            return true
+        }
+        .overlay {
+            if dropTarget {
+                RoundedRectangle(cornerRadius: 7).strokeBorder(.tint, lineWidth: 2).allowsHitTesting(false)
+            }
+        }
         #if os(macOS)
-            .frame(minWidth: 740, minHeight: 490).onReceive(
+            .frame(minWidth: 620, minHeight: 420).onReceive(
                 NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)
             ) { _ in model.checkConnection() }
+            .onChange(of: phase) { _, value in if value == .active { model.checkConnection() } }
             #else
                 .onChange(of: phase) { _, p in
                     if p == .active { model.checkConnection(resume: true) }
@@ -93,86 +114,48 @@ struct BundledPhoto: View {
 }
 struct WelcomeView: View {
     @ObservedObject var model: LibraryModel
-    @Environment(\.colorScheme) var scheme
-    var titleColor: Color { scheme == .dark ? .white : Color(red: 0.10, green: 0.15, blue: 0.15) }
     var body: some View {
-        GeometryReader { geo in
-            let narrow = geo.size.width < 680
-            ScrollView {
-                VStack(alignment: .leading, spacing: narrow ? 28 : 46) {
-                    HStack(spacing: 10) {
-                        BundledPhoto(path: "Brand.png").frame(width: 33, height: 33).clipShape(
-                            RoundedRectangle(cornerRadius: 8))
-                        Text("PhotoCarry").font(.system(size: 20, weight: .semibold, design: .rounded)).foregroundStyle(
-                            titleColor)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                HStack(spacing: 14) {
+                    BundledPhoto(path: "Brand.png").frame(width: 60, height: 60)
+                        .clipShape(RoundedRectangle(cornerRadius: 14)).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("PhotoCarry").font(.largeTitle.bold())
+                        Text("随身硬盘相册").font(.headline).foregroundStyle(.secondary)
                     }
-                    if narrow {
-                        art.frame(height: 190)
-                        introduction
-                    } else {
-                        HStack(spacing: 38) {
-                            introduction.frame(maxWidth: .infinity, alignment: .leading)
-                            art.frame(width: min(geo.size.width * 0.39, 420), height: 310)
+                }
+                Text("选择或拖入一个图库文件夹。").foregroundStyle(.secondary)
+                HStack(spacing: 12) {
+                    Button { model.openPicker = true } label: { Label("打开图库", systemImage: "folder") }
+                        .buttonStyle(.borderedProminent)
+                    Button("浏览示例") { model.startDemo() }.buttonStyle(.bordered)
+                }.controlSize(.large)
+                if !model.recents.isEmpty {
+                    Divider()
+                    Text("最近图库").font(.headline)
+                    VStack(spacing: 2) {
+                        ForEach(model.recents) { recent in
+                            Button { model.reopen(recent) } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "externaldrive").frame(width: 23)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(recent.name).lineLimit(1)
+                                        if let path = recent.path {
+                                            Text(path).font(.caption)
+                                                .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                                        }
+                                    }
+                                    Spacer(minLength: 8)
+                                    Image(systemName: "chevron.forward").font(.caption).foregroundStyle(.secondary)
+                                }.padding(.horizontal, 10).frame(maxWidth: .infinity, minHeight: 46)
+                                    .contentShape(Rectangle())
+                            }.buttonStyle(.plain).accessibilityIdentifier("recent-" + recent.id.uuidString)
                         }
                     }
-                    if !model.recents.isEmpty {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("最近图库").font(.headline)
-                            ForEach(model.recents.prefix(narrow ? 2 : 3)) { recent in
-                                Button {
-                                    model.reopen(recent)
-                                } label: {
-                                    HStack {
-                                        Image(systemName: "externaldrive")
-                                        Text(recent.name)
-                                        Spacer()
-                                        Image(systemName: "chevron.right").font(.caption)
-                                    }.padding(.vertical, 8)
-                                }.buttonStyle(.plain)
-                                Divider()
-                            }
-                        }.frame(maxWidth: 460, alignment: .leading)
-                    }
-                }.padding(.horizontal, narrow ? 26 : 52).padding(.vertical, narrow ? 30 : 42).frame(
-                    maxWidth: 1080, alignment: .leading
-                ).frame(maxWidth: .infinity)
-            }.background(
-                scheme == .dark
-                    ? Color(red: 0.10, green: 0.12, blue: 0.12) : Color(red: 0.969, green: 0.965, blue: 0.949))
+                }
+            }.frame(maxWidth: 510, alignment: .leading).padding(36).frame(maxWidth: .infinity)
         }
-    }
-    var introduction: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("随身硬盘相册").font(.system(size: 40, weight: .semibold)).tracking(-1.6).foregroundStyle(titleColor)
-            Text("打开一个硬盘或文件夹，即可浏览里面的照片和视频。收藏和整理进度会随硬盘一起保存。").font(.body).foregroundStyle(.secondary).lineSpacing(5)
-                .fixedSize(horizontal: false, vertical: true).frame(maxWidth: 370, alignment: .leading)
-            HStack(spacing: 15) {
-                Button {
-                    model.openPicker = true
-                } label: {
-                    Label("打开图库", systemImage: "folder").padding(.horizontal, 9).padding(.vertical, 4)
-                }.buttonStyle(.borderedProminent).controlSize(.large)
-                Button("浏览示例") { model.startDemo() }.buttonStyle(.borderless)
-                if model.opening { ProgressView().controlSize(.small) }
-            }.padding(.top, 7).disabled(model.opening)
-        }
-    }
-    var art: some View {
-        GeometryReader { g in
-            let w = g.size.width
-            let h = g.size.height
-            ZStack {
-                printCard("Samples/海岸/余晖.jpg", w: w * 0.50, h: h * 0.65).rotationEffect(.degrees(9)).position(
-                    x: w * 0.71, y: h * 0.42)
-                printCard("Samples/山野/山脊晨光.jpg", w: w * 0.64, h: h * 0.77).rotationEffect(.degrees(-7)).position(
-                    x: w * 0.41, y: h * 0.52)
-            }
-        }.accessibilityHidden(true)
-    }
-    func printCard(_ path: String, w: CGFloat, h: CGFloat) -> some View {
-        BundledPhoto(path: path).frame(width: w, height: h).clipped().padding(6).padding(.bottom, 9).background(
-            Color.white
-        ).shadow(color: .black.opacity(0.20), radius: 9, x: 0, y: 5)
     }
 }
 
@@ -255,6 +238,7 @@ struct SidePanel: View {
                             ).frame(width: 44, height: 44).contentShape(Rectangle())
                         }.accessibilityLabel("展开或收起").buttonStyle(.plain)
                         Button {
+                            expanded.insert(path)
                             model.change(.all, folder: path)
                             model.mobileTab = 0
                         } label: {

@@ -84,6 +84,7 @@ public final class Catalog: @unchecked Sendable {
     public let transient: Bool
     let db: Database
     let statistics: Database
+    let linkDB: Database
     let reader: Database
     let management: URL
     private let scopedURL: URL
@@ -169,6 +170,14 @@ public final class Catalog: @unchecked Sendable {
             try reader.script("PRAGMA query_only=ON")
             try statistics.script("PRAGMA query_only=ON")
         }
+        if readOnly && !transient {
+            linkDB = try Database(dbURL.path, readOnly: true)
+            try linkDB.script("PRAGMA temp_store=MEMORY")
+            try Self.createLinkTables(linkDB, temporary: true)
+        } else {
+            linkDB = db
+            try Self.createLinkTables(db, temporary: false)
+        }
         completed = true
     }
     deinit { if scoped { scopedURL.stopAccessingSecurityScopedResource() } }
@@ -214,6 +223,20 @@ public final class Catalog: @unchecked Sendable {
         guard !readOnly else { throw CarryError("该图库以只读方式打开。") }
         try checkConnection()
     }
+    public static func verifyLocation(_ url: URL, id: UUID) throws {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let marker = url.appendingPathComponent(".photocarry/library.json")
+        guard let data = try? Data(contentsOf: marker), (try? JSONDecoder().decode(LibraryInfo.self, from: data))?.libraryId == id
+        else { throw CarryError("找不到这份图库。请接入原硬盘，或从“打开图库”重新选择原目录。") }
+    }
+    public func checkPreviewSource(_ url: URL) throws {
+        guard let st = try Disk.node(url) else { throw CarryError("原件已移走或硬盘未连接。") }
+        guard st.st_mode & S_IFMT == S_IFREG else { throw CarryError("该位置不是普通媒体文件。") }
+        guard st.st_size > 0 else { throw CarryError("这个文件是 0 字节，没有可预览的内容。") }
+        guard access(url.path, R_OK) == 0 else { throw CarryError("无法读取原件。请检查文件的读取权限。") }
+    }
+    public func folderURL(_ path: String) throws -> URL { try Disk.child(root, path) }
     public func sourceURL(_ path: String) throws -> URL { try Disk.child(root, path, leaf: true) }
     func managedDir(_ name: String, create: Bool = true) throws -> URL {
         guard ["backups", "exports", "thumbnails", "staging"].contains(name) else { throw CarryError("未知的管理目录。") }

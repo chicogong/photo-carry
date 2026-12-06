@@ -2,14 +2,19 @@ import Foundation
 
 #if os(macOS)
     import CoreServices
+    #if canImport(PhotoCore)
+        import PhotoCore
+    #endif
     private final class WatchListener {
         let root: String
+        let libraryID: UUID
         let changed: ([String]?) -> Void
         var delayed: DispatchWorkItem?
         var pending = Set<String>()
         var rescanAll = false
         let queue = DispatchQueue(label: "PhotoCarry file changes", qos: .utility)
-        init(root: String, changed: @escaping ([String]?) -> Void) {
+        init(root: String, libraryID: UUID, changed: @escaping ([String]?) -> Void) {
+            self.libraryID = libraryID
             self.root = Self.normalized(root)
             self.changed = changed
         }
@@ -37,11 +42,11 @@ import Foundation
             queue.asyncAfter(deadline: .now() + 1.2, execute: task)
         }
     }
-    final class VolumeWatch {
+    final class VolumeWatch: @unchecked Sendable {
         private var stream: FSEventStreamRef?
         private let listener: WatchListener
-        init?(url: URL, changed: @escaping ([String]?) -> Void) {
-            listener = WatchListener(root: url.path, changed: changed)
+        init?(url: URL, libraryID: UUID, changed: @escaping ([String]?) -> Void) {
+            listener = WatchListener(root: url.path, libraryID: libraryID, changed: changed)
             var context = FSEventStreamContext(
                 version: 0, info: Unmanaged.passUnretained(listener).toOpaque(),
                 retain: { ptr in
@@ -76,6 +81,8 @@ import Foundation
                     }
                     let relative = String(path.dropFirst(state.root.count + 1))
                     if relative.split(separator: "/").contains(where: { $0.hasPrefix(".") }) { continue }
+                    if let first = relative.split(separator: "/").first, first.hasPrefix("PhotoCarry 整理"),
+                        Catalog.isReviewDirectory(URL(fileURLWithPath: state.root).appendingPathComponent(String(first)), libraryID: state.libraryID) { continue }
                     parents.insert((relative as NSString).deletingLastPathComponent)
                     let isDirectory = flags[i] & UInt32(kFSEventStreamEventFlagItemIsDir) != 0
                     let removed =
@@ -87,7 +94,7 @@ import Foundation
             }
             let flags = UInt32(
                 kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagFileEvents
-                    | kFSEventStreamCreateFlagWatchRoot | kFSEventStreamCreateFlagNoDefer)
+                    | kFSEventStreamCreateFlagNoDefer)
             stream = FSEventStreamCreate(
                 nil, callback, &context, [url.path] as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
                 0.7, flags)
@@ -96,13 +103,12 @@ import Foundation
             guard FSEventStreamStart(stream) else { return nil }
         }
         deinit {
-            if let stream {
-                FSEventStreamStop(stream)
-                FSEventStreamInvalidate(stream)
-                FSEventStreamRelease(stream)
-            }
             let state = listener
-            state.queue.async { state.delayed?.cancel() }
+            let stream = stream
+            DispatchQueue.global(qos: .utility).async {
+                if let stream { FSEventStreamStop(stream); FSEventStreamInvalidate(stream) }
+                state.queue.async { state.delayed?.cancel() }
+            }
         }
     }
 #endif

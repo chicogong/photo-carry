@@ -12,6 +12,13 @@ public final class Thumbnails: @unchecked Sendable {
         q.qualityOfService = .userInitiated
         return q
     }()
+    private let previewQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "PhotoCarry full preview"
+        q.maxConcurrentOperationCount = 1
+        q.qualityOfService = .userInitiated
+        return q
+    }()
     private let memory = NSCache<NSString, CGImage>()
     private init() { memory.totalCostLimit = 96 * 1024 * 1024 }
 
@@ -48,22 +55,25 @@ public final class Thumbnails: @unchecked Sendable {
                                     let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
                                     generator.appliesPreferredTrackTransform = true
                                     generator.maximumSize = CGSize(width: pixels, height: pixels)
-                                    return try? generator.copyCGImage(at: .zero, actualTime: nil)
+                                    if let first = try? generator.copyCGImage(at: .zero, actualTime: nil) { return first }
+                                    return try? generator.copyCGImage(at: CMTime(seconds: 0.5, preferredTimescale: 600), actualTime: nil)
                                 }
                                 guard
                                     let source = CGImageSourceCreateWithURL(
                                         url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
                                 else { return nil }
-                                return CGImageSourceCreateThumbnailAtIndex(
-                                    source, 0,
-                                    [
-                                        (pixels <= 512
-                                            ? kCGImageSourceCreateThumbnailFromImageIfAbsent
-                                            : kCGImageSourceCreateThumbnailFromImageAlways): true,
-                                        kCGImageSourceCreateThumbnailWithTransform: true,
-                                        kCGImageSourceThumbnailMaxPixelSize: pixels,
-                                        kCGImageSourceShouldCacheImmediately: true,
-                                    ] as CFDictionary)
+                                var options: [CFString: Any] = [
+                                    kCGImageSourceCreateThumbnailWithTransform: true,
+                                    kCGImageSourceThumbnailMaxPixelSize: pixels,
+                                    kCGImageSourceShouldCacheImmediately: true,
+                                ]
+                                if pixels <= 512 {
+                                    options[kCGImageSourceCreateThumbnailFromImageIfAbsent] = true
+                                    if let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) { return image }
+                                    options.removeValue(forKey: kCGImageSourceCreateThumbnailFromImageIfAbsent)
+                                }
+                                options[kCGImageSourceCreateThumbnailFromImageAlways] = true
+                                return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
                             }
                             if let decoded, pixels <= 512, !catalog.readOnly, operation?.isCancelled == false,
                                 let file = self.cacheURL(asset, catalog, pixels: pixels, create: true)
@@ -88,7 +98,7 @@ public final class Thumbnails: @unchecked Sendable {
                         gate.finish(img)
                     }
                     gate.install(operation, continuation)
-                    self.queue.addOperation(operation)
+                    (pixels > 512 ? self.previewQueue : self.queue).addOperation(operation)
                 }
             }, onCancel: { gate.cancel() })
     }

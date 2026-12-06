@@ -123,7 +123,7 @@ private struct DirectoryInventory {
     let stamp: Double
     let children: [String]
     let files: [FileStamp]
-    init(root: URL, path: String) throws {
+    init(root: URL, path: String, libraryID: UUID) throws {
         self.path = path
         let dir = try Disk.child(root, path)
         let keys: Set<URLResourceKey> = [
@@ -139,7 +139,7 @@ private struct DirectoryInventory {
         var files = [FileStamp]()
         for url in entries {
             let name = url.lastPathComponent
-            if name.hasPrefix(".") || Disk.isPackage(name) { continue }
+            if name.hasPrefix(".") || Disk.isPackage(name) || (path.isEmpty && Catalog.isReviewDirectory(url, libraryID: libraryID)) { continue }
             let v = try url.resourceValues(forKeys: keys)
             guard v.isSymbolicLink != true else { continue }
             if v.isDirectory == true {
@@ -344,7 +344,7 @@ extension Catalog {
                 let path = row[0].string
                 let priority = row[1].integer
                 let inv: DirectoryInventory
-                do { inv = try DirectoryInventory(root: root, path: path) } catch {
+                do { inv = try DirectoryInventory(root: root, path: path, libraryID: info.libraryId) } catch {
                     try checkConnection()
                     warnings += 1
                     try db.transaction {

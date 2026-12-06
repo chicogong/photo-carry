@@ -8,17 +8,73 @@
     private final class PhotoGridView: NSCollectionView {
         var openItem: ((IndexPath) -> Void)?
         var zoom: ((CGFloat) -> Void)?
+        var sourceForItem: ((IndexPath) -> URL?)?
+        var openDirectory: (([URL]) -> Bool)?
+        private var dropFolder: URL?
+        private func highlightDrop(_ active: Bool) {
+            guard let scroll = enclosingScrollView else { return }
+            scroll.wantsLayer = true
+            scroll.layer?.borderColor = NSColor.controlAccentColor.cgColor
+            scroll.layer?.borderWidth = active ? 2 : 0
+        }
+        override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+            let files = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+            dropFolder = nil
+            if files?.count == 1, let url = files?.first, (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                dropFolder = url
+            }
+            highlightDrop(dropFolder != nil)
+            return dropFolder == nil ? [] : .copy
+        }
+        override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { dropFolder == nil ? [] : .copy }
+        override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { dropFolder != nil }
+        override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+            defer { dropFolder = nil; highlightDrop(false) }
+            guard let dropFolder else { return false }
+            return openDirectory?([dropFolder]) ?? false
+        }
+        override func draggingExited(_ sender: NSDraggingInfo?) { dropFolder = nil; highlightDrop(false) }
+        private var pressed: IndexPath?
+        private var origin = NSPoint.zero
+        private(set) var interaction = 0
+        override func scrollWheel(with event: NSEvent) { interaction &+= 1; super.scrollWheel(with: event) }
+        func cancelPress() { pressed = nil }
+        override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        private func cell(at point: NSPoint) -> IndexPath? {
+            let region = NSRect(origin: point, size: NSSize(width: 1, height: 1))
+            return collectionViewLayout?.layoutAttributesForElements(in: region).first {
+                $0.representedElementCategory == .item && $0.frame.contains(point)
+            }?.indexPath
+        }
         override func mouseDown(with event: NSEvent) {
+            interaction &+= 1
             let point = convert(event.locationInWindow, from: nil)
-            guard let index = indexPathForItem(at: point) else {
+            guard let index = cell(at: point) else {
                 super.mouseDown(with: event)
                 return
             }
             window?.makeFirstResponder(self)
             selectionIndexPaths = [index]
-            openItem?(index)
+            pressed = index
+            origin = event.locationInWindow
         }
+        override func mouseUp(with event: NSEvent) {
+            defer { pressed = nil }
+            guard let pressed, cell(at: convert(event.locationInWindow, from: nil)) == pressed else { return }
+            openItem?(pressed)
+        }
+        override func mouseDragged(with event: NSEvent) {
+            guard let index = pressed, hypot(event.locationInWindow.x - origin.x, event.locationInWindow.y - origin.y) >= 5 else { return }
+            pressed = nil
+            guard let url = sourceForItem?(index), let rect = collectionViewLayout?.layoutAttributesForItem(at: index)?.frame else { return }
+            let item = NSDraggingItem(pasteboardWriter: url as NSURL)
+            let bitmap = (self.item(at: index)?.view as? TileCanvas)?.bitmap
+            let icon = bitmap.map { NSImage(cgImage: $0, size: rect.size) } ?? NSWorkspace.shared.icon(forFile: url.path)
+            item.setDraggingFrame(rect, contents: icon)
+            beginDraggingSession(with: [item], event: event, source: self)
+        }
+        override func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation { .copy }
         override func keyDown(with event: NSEvent) {
             if [36, 76].contains(event.keyCode),
                 let index = selectionIndexPaths.first
@@ -34,6 +90,13 @@
 
     private final class TileCanvas: NSView {
         var bitmap: CGImage? { didSet { needsDisplay = true } }
+        var placeholder = "photo" { didSet { if placeholder != oldValue { needsDisplay = true } } }
+        var activate: (() -> Void)?
+        override func accessibilityPerformPress() -> Bool {
+            guard let activate else { return false }
+            activate()
+            return true
+        }
         var selected = false { didSet { needsDisplay = true } }
         override func draw(_ dirtyRect: NSRect) {
             let outline = NSBezierPath(roundedRect: bounds, xRadius: 5, yRadius: 5)
@@ -46,6 +109,11 @@
                 let h = CGFloat(bitmap.height) * scale
                 context.interpolationQuality = .medium
                 context.draw(bitmap, in: CGRect(x: bounds.midX - w / 2, y: bounds.midY - h / 2, width: w, height: h))
+            }
+            if bitmap == nil, let glyph = NSImage(systemSymbolName: placeholder, accessibilityDescription: nil) {
+                let side = min(32, bounds.width / 4)
+                glyph.draw(in: CGRect(x: bounds.midX - side / 2, y: bounds.midY - side / 2, width: side, height: side),
+                    from: .zero, operation: .sourceOver, fraction: 0.45)
             }
             if selected {
                 NSColor.controlAccentColor.setStroke()
@@ -86,6 +154,7 @@
                 || shown?.size != asset.size
             shown = asset
             library = catalog.info.libraryId
+            canvas.placeholder = asset.missing ? "externaldrive.badge.exclamationmark" : (asset.isVideo ? "film" : "photo")
             view.toolTip = asset.name
             view.setAccessibilityLabel(asset.name)
             for icon in badges.arrangedSubviews {
@@ -111,6 +180,10 @@
                 canvas.bitmap = hit
                 if hit == nil {
                     decode = Task { [weak self] in
+                        if asset.isVideo || asset.size > 24 * 1024 * 1024 {
+                            try? await Task.sleep(for: .milliseconds(100))
+                            guard !Task.isCancelled else { return }
+                        }
                         let image = await Thumbnails.shared.image(asset, in: catalog)
                         if !Task.isCancelled { self?.canvas.bitmap = image }
                     }
@@ -135,6 +208,8 @@
             let c = context.coordinator
             let grid = c.grid
             grid.collectionViewLayout = c.layout
+            grid.registerForDraggedTypes([.fileURL])
+            grid.openDirectory = { [weak model] urls in model?.openDroppedDirectory(urls) ?? false }
             grid.backgroundColors = [.clear]
             grid.isSelectable = true
             grid.allowsMultipleSelection = false
@@ -144,6 +219,10 @@
             grid.openItem = { [weak c] index in
                 guard let c, c.rows.indices.contains(index.item) else { return }
                 c.model.view(c.rows[index.item])
+            }
+            grid.sourceForItem = { [weak c] index in
+                guard let c, c.rows.indices.contains(index.item) else { return nil }
+                return try? c.catalog.sourceURL(c.rows[index.item].relativePath)
             }
             grid.zoom = { [weak model] scale in
                 guard let model else { return }
@@ -185,6 +264,7 @@
                         }
                     }
                 } else {
+                    c.grid.cancelPress()
                     c.grid.reloadData()
                 }
             }
@@ -195,8 +275,9 @@
             if c.request != model.scrollRequest {
                 c.request = model.scrollRequest
                 if let request = c.request, let i = c.rows.firstIndex(where: { $0.id == request.id }) {
+                    let interaction = c.grid.interaction
                     DispatchQueue.main.async { [weak c] in
-                        guard let c, c.request == request, c.rows.indices.contains(i) else { return }
+                        guard let c, c.grid.interaction == interaction, c.request == request, c.rows.indices.contains(i) else { return }
                         c.grid.scrollToItems(at: [IndexPath(item: i, section: 0)], scrollPosition: .top)
                     }
                 }
@@ -239,6 +320,10 @@
                 -> NSCollectionViewItem
             {
                 let tile = cv.makeItem(withIdentifier: PhotoTile.reuseID, for: index) as! PhotoTile
+                (tile.view as? TileCanvas)?.activate = { [weak self, weak tile] in
+                    guard let self, let tile, let current = grid.indexPath(for: tile), rows.indices.contains(current.item) else { return }
+                    model.view(rows[current.item])
+                }
                 tile.configure(rows[index.item], in: catalog)
                 return tile
             }

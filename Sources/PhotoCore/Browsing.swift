@@ -91,7 +91,7 @@ extension Catalog {
     private var fields: String {
         "a.id,a.path,a.folder,a.name,a.kind,a.size,a.mtime,a.taken,a.lat,a.lon,coalesce(f.favorite,0),coalesce(f.review,''),a.missing"
     }
-    private func predicate(_ s: Selection, monthIndex: Bool = false) -> (String, [SQL]) {
+    private func predicate(_ s: Selection, monthIndex: Bool = false, links: Bool = false) -> (String, [SQL]) {
         var terms = ["a.owner IS NULL", "a.kind!='sidecar'", s.shelf == .missing ? "a.missing=1" : "a.missing=0"]
         var args = [SQL]()
         switch s.shelf {
@@ -102,8 +102,18 @@ extension Catalog {
         default: break
         }
         if let folder = s.folder, !folder.isEmpty {
-            terms.append("a.path>=? AND a.path<?")
-            args += [.text(folder + "/"), .text(folder + "0")]
+            let range: [SQL] = [.text(folder + "/"), .text(folder + "0")]
+            if links {
+                terms.append("""
+                    a.id IN (SELECT id FROM assets WHERE path>=? AND path<? UNION
+                        SELECT coalesce(b.owner,b.id) FROM folder_links l JOIN assets b ON b.path=l.target
+                        WHERE l.folder=? OR (l.folder>=? AND l.folder<?))
+                    """)
+                args += range + [.text(folder)] + range
+            } else {
+                terms.append("a.path>=? AND a.path<?")
+                args += range
+            }
         }
         if !s.search.isEmpty {
             terms.append("instr(lower(a.path),lower(?))>0")
@@ -116,6 +126,8 @@ extension Catalog {
         let source: String
         if [.favorites, .pending, .kept].contains(s.shelf) {
             source = " FROM flags f CROSS JOIN assets a ON a.id=f.id"
+        } else if links {
+            source = " FROM assets a LEFT JOIN flags f ON f.id=a.id"
         } else {
             let index: String
             if s.folder?.isEmpty == false {
@@ -178,29 +190,35 @@ extension Catalog {
     public func page(_ s: Selection = Selection(), offset: Int = 0, limit: Int = 120) throws -> [Asset] {
         let offset = max(0, offset)
         let limit = min(max(0, limit), 1000)
-        return try reader.cachedPage(s, offset: offset, limit: limit) { try fetchPage(s, offset: offset, limit: limit) }
+        let links = try hasFolderLinks(s.folder)
+        let connection = links && readOnly ? linkDB : reader
+        return try connection.cachedPage(s, offset: offset, limit: limit) {
+            try fetchPage(s, offset: offset, limit: limit, links: links, connection: connection)
+        }
     }
-    private func fetchPage(_ s: Selection, offset: Int, limit: Int) throws -> [Asset] {
-        if let folder = plainFolder(s), s.order != .name {
+    private func fetchPage(_ s: Selection, offset: Int, limit: Int, links: Bool, connection: Database) throws -> [Asset] {
+        if !links, let folder = plainFolder(s), s.order != .name {
             return try folderPage(folder, order: s.order, offset: offset, limit: limit)
         }
-        let (from, args) = predicate(s)
+        let (from, args) = predicate(s, links: links)
         let ordering: String
         switch s.order {
         case .newest: ordering = "a.taken DESC,a.path"
         case .oldest: ordering = "a.taken ASC,a.path DESC"
         case .name: ordering = "a.name COLLATE NOCASE,a.path"
         }
-        return try reader.run(
+        return try connection.run(
             "SELECT " + fields + from + " ORDER BY " + ordering + " LIMIT ? OFFSET ?",
             args + [.int(Int64(min(max(0, limit), 1000))), .int(Int64(max(0, offset)))]
         ).map(Asset.init)
     }
     public func count(_ s: Selection = Selection()) throws -> Int {
-        try statistics.cachedCount(s) { try fetchCount(s) }
+        let links = try hasFolderLinks(s.folder)
+        let connection = links && readOnly ? linkDB : statistics
+        return try connection.cachedCount(s) { try fetchCount(s, links: links, connection: connection) }
     }
-    private func fetchCount(_ s: Selection) throws -> Int {
-        if let folder = plainFolder(s) {
+    private func fetchCount(_ s: Selection, links: Bool, connection: Database) throws -> Int {
+        if !links, let folder = plainFolder(s) {
             let base =
                 "SELECT count(*) FROM assets INDEXED BY asset_folder_timeline WHERE owner IS NULL AND kind!='sidecar' AND missing=0 AND "
             let rows = try statistics.run(
@@ -208,11 +226,11 @@ extension Catalog {
                 [.text(folder), .text(folder + "/"), .text(folder + "0")])
             return rows.reduce(0) { $0 + Int($1[0].integer) }
         }
-        let (from, args) = predicate(s, monthIndex: s.shelf == .all && s.folder == nil)
+        let (from, args) = predicate(s, monthIndex: s.shelf == .all && s.folder == nil, links: links)
         let counted =
             [Shelf.all, .videos, .missing].contains(s.shelf)
             ? from.replacingOccurrences(of: " LEFT JOIN flags f ON f.id=a.id", with: "") : from
-        return Int(try statistics.run("SELECT count(*)" + counted, args).first?[0].integer ?? 0)
+        return Int(try connection.run("SELECT count(*)" + counted, args).first?[0].integer ?? 0)
     }
     public func asset(id: String) throws -> Asset? {
         try db.run("SELECT " + fields + " FROM assets a LEFT JOIN flags f ON f.id=a.id WHERE a.id=?", [.text(id)]).first
@@ -241,9 +259,11 @@ extension Catalog {
     public func months(_ selection: Selection) throws -> [String] {
         var s = selection
         s.month = ""
-        let (origin, args) = predicate(s, monthIndex: true)
+        let links = try hasFolderLinks(s.folder)
+        let connection = links && readOnly ? linkDB : statistics
+        let (origin, args) = predicate(s, monthIndex: true, links: links)
         let from = origin.replacingOccurrences(of: " LEFT JOIN flags f ON f.id=a.id", with: "")
-        return try statistics.run("SELECT DISTINCT a.month AS month" + from + " ORDER BY month DESC", args).map {
+        return try connection.run("SELECT DISTINCT a.month AS month" + from + " ORDER BY month DESC", args).map {
             $0[0].string
         }
     }
@@ -297,6 +317,7 @@ extension Catalog {
             try db.run(
                 "INSERT OR REPLACE INTO flags VALUES(?,?,?)", [.text(id), .int(newFavorite ? 1 : 0), .text(review)])
         }
+        try refreshReviewFolders(assetID: id)
     }
     public func restorePending() throws {
         try requireWrite()
@@ -306,15 +327,18 @@ extension Catalog {
                 [.text(UUID().uuidString)])
             try db.run("UPDATE flags SET review='' WHERE review='pending'")
         }
+        try refreshReviewFolders()
     }
     @discardableResult public func undo() throws -> String? {
         try requireWrite()
-        return try db.transaction {
+        let id: String? = try db.transaction {
             guard let r = try db.run("SELECT op,id FROM history ORDER BY seq DESC LIMIT 1").first else { return nil }
             try db.run("INSERT OR REPLACE INTO flags SELECT id,favorite,review FROM history WHERE op=?", [r[0]])
             try db.run("DELETE FROM history WHERE op=?", [r[0]])
             return r[1].string
         }
+        if id != nil { try refreshReviewFolders() }
+        return id
     }
     public func preferences(_ key: String) throws -> LocationPrefs {
         guard let text = try reader.run("SELECT value FROM prefs WHERE scope=?", [.text(key)]).first?[0].string else {
@@ -339,8 +363,10 @@ extension Catalog {
 extension Catalog {
     public func position(id: String, in selection: Selection) throws -> Int? {
         guard let a = try asset(id: id) else { return nil }
-        let (from, args) = predicate(selection)
-        guard try !db.run("SELECT 1" + from + " AND a.id=?", args + [.text(id)]).isEmpty else { return nil }
+        let links = try hasFolderLinks(selection.folder)
+        let connection = links && readOnly ? linkDB : reader
+        let (from, args) = predicate(selection, links: links)
+        guard try !connection.run("SELECT 1" + from + " AND a.id=?", args + [.text(id)]).isEmpty else { return nil }
         let condition: String
         let values: [SQL]
         if selection.order == .name {
@@ -355,6 +381,6 @@ extension Catalog {
                 .text(a.relativePath),
             ]
         }
-        return Int(try db.run("SELECT count(*)" + from + " AND " + condition, args + values).first?[0].integer ?? 0)
+        return Int(try connection.run("SELECT count(*)" + from + " AND " + condition, args + values).first?[0].integer ?? 0)
     }
 }

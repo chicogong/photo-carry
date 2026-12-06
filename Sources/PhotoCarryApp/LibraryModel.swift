@@ -8,8 +8,8 @@ import SwiftUI
     import AppKit
 #endif
 
-func offMain<T>(_ action: @escaping () throws -> T) async throws -> T {
-    let worker = Task.detached(priority: .userInitiated) {
+func offMain<T>(priority: TaskPriority = .userInitiated, _ action: @escaping () throws -> T) async throws -> T {
+    let worker = Task.detached(priority: priority) {
         try Task.checkCancellation()
         return try action()
     }
@@ -18,7 +18,8 @@ func offMain<T>(_ action: @escaping () throws -> T) async throws -> T {
 struct RecentLibrary: Codable, Identifiable {
     let id: UUID
     let name: String
-    let bookmark: Data
+    var bookmark: Data
+    var path: String? = nil
 }
 
 @MainActor final class LibraryModel: ObservableObject {
@@ -59,6 +60,8 @@ struct RecentLibrary: Codable, Identifiable {
     private var reviewTask: Task<Void, Never>?
     private var transferTask: Task<Void, Never>?
     private var saveTask: Task<Void, Never>?
+    @Published private(set) var checkingLinks = false
+    private var linkTask: Task<Void, Never>?
     private var scopeTask: Task<Void, Never>?
     private var openingToken = UUID()
     private var queryToken = UUID()
@@ -82,11 +85,12 @@ struct RecentLibrary: Codable, Identifiable {
     var topVisibleID: String?
     #if os(macOS)
         private var watcher: VolumeWatch?
+        private var watchTask: Task<Void, Never>?
     #endif
     var canEdit: Bool { catalog != nil && catalog?.readOnly == false && !migrating }
     var title: String { selection.folder.map { ($0 as NSString).lastPathComponent } ?? selection.shelf.title }
 
-    func open(_ url: URL, access: Catalog.Access = .openOrCreate) {
+    func open(_ url: URL, access: Catalog.Access = .openOrCreate, expectedID: UUID? = nil) {
         guard !migrating else { return }
         close()
         let token = UUID()
@@ -95,6 +99,7 @@ struct RecentLibrary: Codable, Identifiable {
         Task {
             do {
                 let (cat, work) = try await offMain {
+                    if let expectedID { try Catalog.verifyLocation(url, id: expectedID) }
                     let cat = try Catalog.openSelected(url, access: access)
                     return (cat, try cat.startupWork())
                 }
@@ -102,8 +107,18 @@ struct RecentLibrary: Codable, Identifiable {
                 catalog = cat
                 opening = false
                 #if os(macOS)
-                    watcher = VolumeWatch(url: cat.root) { [weak self] folders in
-                        Task { @MainActor in if self?.catalog === cat { self?.changedOnDisk(folders: folders) } }
+                    if !cat.readOnly || cat.transient {
+                        let changed: @Sendable ([String]?) -> Void = { [weak self] folders in
+                            Task { @MainActor in
+                                if self?.catalog === cat { self?.changedOnDisk(folders: folders) }
+                            }
+                        }
+                        watchTask = Task {
+                            let watcher = try? await offMain(priority: .utility) {
+                                VolumeWatch(url: cat.root, libraryID: cat.info.libraryId, changed: changed)
+                            }
+                            if !Task.isCancelled, catalog === cat { self.watcher = watcher }
+                        }
                     }
                 #endif
                 if access == .openOrCreate { Task { await remember(url, cat: cat) } }
@@ -125,34 +140,91 @@ struct RecentLibrary: Codable, Identifiable {
         }
     }
     private func remember(_ url: URL, cat: Catalog) async {
+        guard catalog === cat else { return }
         #if os(macOS)
             let options: URL.BookmarkCreationOptions = [.withSecurityScope]
         #else
             let options: URL.BookmarkCreationOptions = [.minimalBookmark]
         #endif
-        guard
-            let data = try? await offMain({
-                try url.bookmarkData(options: options, includingResourceValuesForKeys: nil, relativeTo: nil)
-            }), catalog === cat
-        else { return }
+        let old = recents.first { $0.id == cat.info.libraryId }
         recents.removeAll { $0.id == cat.info.libraryId }
-        recents.insert(RecentLibrary(id: cat.info.libraryId, name: cat.info.libraryName, bookmark: data), at: 0)
+        recents.insert(RecentLibrary(id: cat.info.libraryId, name: cat.info.libraryName, bookmark: old?.bookmark ?? Data(),
+            path: url.path), at: 0)
         recents = Array(recents.prefix(12))
+        saveRecents()
+        let data = try? await offMain(priority: .utility) {
+            if let scoped = try? url.bookmarkData(options: options, includingResourceValuesForKeys: nil, relativeTo: nil) { return scoped }
+            return try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        }
+        if let data, catalog === cat, let index = recents.firstIndex(where: { $0.id == cat.info.libraryId }) {
+            recents[index].bookmark = data
+            saveRecents()
+        }
+    }
+    private func saveRecents() {
         UserDefaults.standard.set(try? JSONEncoder().encode(recents), forKey: "recentLibraries")
     }
     func reopen(_ recent: RecentLibrary) {
-        do {
-            var stale = false
-            #if os(macOS)
-                let opts: URL.BookmarkResolutionOptions = [.withSecurityScope, .withoutUI, .withoutMounting]
-            #else
-                let opts: URL.BookmarkResolutionOptions = [.withoutUI]
-            #endif
-            let url = try URL(
-                resolvingBookmarkData: recent.bookmark, options: opts, relativeTo: nil, bookmarkDataIsStale: &stale)
-            open(url)
-        } catch { self.error = "无法打开「\(recent.name)」。请接入硬盘后重新选择目录。" }
+        guard !migrating else { return }
+        let token = UUID()
+        openingToken = token
+        opening = true
+        Task {
+            do {
+                let url = try await offMain {
+                    #if os(macOS)
+                    let options: [URL.BookmarkResolutionOptions] = [[.withSecurityScope, .withoutUI, .withoutMounting], [.withoutUI, .withoutMounting]]
+                    #else
+                    let options: [URL.BookmarkResolutionOptions] = [[.withoutUI]]
+                    #endif
+                    var stale = false
+                    for option in options where !recent.bookmark.isEmpty {
+                        if let url = try? URL(resolvingBookmarkData: recent.bookmark, options: option, relativeTo: nil,
+                            bookmarkDataIsStale: &stale), (try? Catalog.verifyLocation(url, id: recent.id)) != nil { return url }
+                    }
+                    if let path = recent.path {
+                        let url = URL(fileURLWithPath: path, isDirectory: true)
+                        try Catalog.verifyLocation(url, id: recent.id)
+                        return url
+                    }
+                    throw CarryError("请接入「\(recent.name)」所在的硬盘，或从“打开图库”重新选择原目录。")
+                }
+                guard openingToken == token else { return }
+                open(url, expectedID: recent.id)
+            } catch {
+                if openingToken == token { opening = false; self.error = error.localizedDescription }
+            }
+        }
     }
+    /// A drop uses the same opening and permission path as the system folder picker.
+    func openDroppedDirectory(_ urls: [URL]) -> Bool {
+        guard !migrating, urls.count == 1, let url = urls.first, url.isFileURL,
+            (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return false }
+        open(url)
+        return true
+    }
+    #if os(macOS)
+    func showFolder(_ path: String?) {
+        guard let cat = catalog else { return }
+        Task {
+            do {
+                let url = try await offMain { try cat.folderURL(path ?? "") }
+                if catalog === cat { NSWorkspace.shared.open(url) }
+            } catch { if catalog === cat { self.error = error.localizedDescription } }
+        }
+    }
+    func showReviewFolder(_ shelf: Shelf) {
+        guard let cat = catalog else { return }
+        let previous = reviewTask
+        Task {
+            do {
+                await previous?.value
+                let url = try await offMain { try cat.reviewFolder(shelf) }
+                if catalog === cat { NSWorkspace.shared.open(url) }
+            } catch { if catalog === cat { self.error = error.localizedDescription } }
+        }
+    }
+    #endif
     func startDemo() {
         guard !opening else { return }
         opening = true
@@ -175,8 +247,11 @@ struct RecentLibrary: Codable, Identifiable {
         queryToken = UUID()
         scanTask?.cancel()
         browseTask?.cancel()
+        linkTask?.cancel()
+        checkingLinks = false
         scopeTask?.cancel()
         #if os(macOS)
+            watchTask?.cancel()
             watcher = nil
         #endif
         scopedReset()
@@ -336,6 +411,7 @@ struct RecentLibrary: Codable, Identifiable {
             guard scanToken == token else { return }
             scanning = false
             readingMetadata = false
+            if !paused, let folder = selection.folder { loadFolderLinks(folder, in: cat) }
             runQueuedChanges()
         }
     }
@@ -349,6 +425,8 @@ struct RecentLibrary: Codable, Identifiable {
     }
     func change(_ shelf: Shelf, folder: String? = nil) {
         if !media.isEmpty { persist(now: true) }
+        linkTask?.cancel()
+        checkingLinks = false
         scopeTask?.cancel()
         browseTask?.cancel()
         queryToken = UUID()
@@ -385,6 +463,7 @@ struct RecentLibrary: Codable, Identifiable {
             density = prefs.density
             reload()
             if let folder {
+                loadFolderLinks(folder, in: cat)
                 if scanning {
                     Task.detached(priority: .utility) { try? cat.prioritize(folder: folder) }
                 } else {
@@ -393,8 +472,35 @@ struct RecentLibrary: Codable, Identifiable {
             }
         }
     }
+    private func loadFolderLinks(_ folder: String, in cat: Catalog) {
+        linkTask?.cancel()
+        checkingLinks = true
+        linkTask = Task {
+            do {
+                while loadingPage { try await Task.sleep(for: .milliseconds(15)) }
+                if !media.isEmpty { try await Task.sleep(for: .milliseconds(250)) }
+                let changed = try await offMain(priority: .utility) {
+                    var last = Date.distantPast
+                    return try cat.prepareFolderLinks(folder) {
+                        if Date().timeIntervalSince(last) > 0.45 {
+                            last = Date()
+                            Task { @MainActor in
+                                if self.catalog === cat, self.selection.folder == folder, self.media.isEmpty { self.reload() }
+                            }
+                        }
+                    }
+                }
+                guard !Task.isCancelled, catalog === cat, selection.folder == folder else { return }
+                checkingLinks = false
+                if changed { reload() }
+            } catch is CancellationError {} catch {
+                if !Task.isCancelled, catalog === cat, selection.folder == folder { checkingLinks = false; notice = error.localizedDescription }
+            }
+        }
+    }
     func search(_ text: String) {
         guard selection.search != text else { return }
+        viewed = nil
         selection.search = text
         offset = 0
         reload(delay: true)

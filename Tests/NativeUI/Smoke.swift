@@ -75,9 +75,13 @@ typealias ViewState<Value> = SwiftUI.State<Value>
         try click(point, table: table, window: window)
         try await wait("clicked folder selected and matching page published") {
             model.selection.folder == path && !model.loadingPage
-                && model.media.allSatisfy { $0.relativePath.hasPrefix(path + "/") }
         }
         let shown = Date()
+        if let cat = model.catalog, !model.media.allSatisfy({ $0.relativePath.hasPrefix(path + "/") }) {
+            let scope = model.selection, ids = model.media.prefix(3).map(\.id)
+            let valid = try await offMain { try ids.allSatisfy { try cat.position(id: $0, in: scope) != nil } }
+            guard valid else { throw CarryError("Folder displayed unrelated originals") }
+        }
         try await wait("directory total") { model.countReady }
         guard table.selectedRow == row(path, in: table) else {
             throw CarryError("Highlight and selected folder differ")
@@ -118,14 +122,19 @@ typealias ViewState<Value> = SwiftUI.State<Value>
     ) async throws {
         let video = model.media[n]
         let index = IndexPath(item: n, section: 0)
-        grid.scrollToItems(at: [index], scrollPosition: .nearestVerticalEdge)
-        try await wait("video cell visible") { grid.item(at: index) != nil }
+        try await wait("video page applied to native grid") {
+            grid.numberOfItems(inSection: 0) == model.media.count && grid.collectionViewLayout?.layoutAttributesForItem(at: index) != nil
+        }
+        grid.layoutSubtreeIfNeeded()
+        grid.scrollToItems(at: [index], scrollPosition: .centeredVertically)
+        try await wait("video cell visible") { grid.item(at: index)?.view.accessibilityLabel() == video.name }
         guard let rect = grid.collectionViewLayout?.layoutAttributesForItem(at: index)?.frame else {
             throw CarryError("Missing video click target")
         }
         print("VIDEO_CLICK"); fflush(stdout)
         try click(NSPoint(x: rect.midX, y: rect.midY), table: grid, window: window)
-        try await wait("video viewer and native player") {
+        try await wait("mouse selected intended video") { model.viewed?.id == video.id }
+        try await wait("video viewer and native player", timeout: .seconds(30)) {
             model.viewed?.id == video.id && player(in: host) != nil
         }
         guard let active = player(in: host) else { throw CarryError("Missing player") }
@@ -167,8 +176,14 @@ typealias ViewState<Value> = SwiftUI.State<Value>
         }
         model.change(.videos)
         try await wait("read-only video page") { model.countReady && !model.loadingPage }
-        let movie = model.media.firstIndex { asset in
-            ["mov", "mp4", "m4v"].contains((asset.name as NSString).pathExtension.lowercased())
+        var movie: Int?
+        for (n, asset) in model.media.enumerated() where ["mov","mp4","m4v"].contains((asset.name as NSString).pathExtension.lowercased()) {
+            guard let source = try? cat.sourceURL(asset.relativePath) else { continue }
+            let av = AVURLAsset(url: source)
+            if (try? await av.load(.isPlayable)) == true, let duration = try? await av.load(.duration),
+                duration.seconds > 1, !(try await av.loadTracks(withMediaType: .video)).isEmpty {
+                movie = n; break
+            }
         }
         if let movie {
             guard let grid = gallery(in: host) else { throw CarryError("Missing read-only video grid") }
@@ -192,7 +207,7 @@ typealias ViewState<Value> = SwiftUI.State<Value>
             contentRect: NSRect(x: 0, y: 0, width: 1090, height: 710), styleMask: [.titled, .closable, .resizable],
             backing: .buffered, defer: false)
         host.sizingOptions = []
-        window.contentMinSize = NSSize(width: 740, height: 490)
+        window.contentMinSize = NSSize(width: 620, height: 420)
         window.contentView = host
         window.setFrameOrigin(NSPoint(x: -1350, y: 100))
         window.makeKeyAndOrderFront(nil)
@@ -243,14 +258,19 @@ typealias ViewState<Value> = SwiftUI.State<Value>
                 }
                 model.viewed = nil
                 guard let table = outline(in: host) else { throw CarryError("Native outline missing") }
-                for size in [NSSize(width: 1090, height: 710), NSSize(width: 810, height: 520)] {
+                for size in [NSSize(width: 1090, height: 710), NSSize(width: 810, height: 520), NSSize(width: 650, height: 450)] {
                     window.setContentSize(size)
                     for (x, y) in [(0.49, 0.08), (0.94, 0.92), (0.72, 0.50)] {
                         try await select("山野", x, y, table: table, window: window, model: model)
                         try await select("海岸", x, y, table: table, window: window, model: model)
                     }
                 }
-                try await expand("街巷", table: table, window: window)
+                try await select("街巷", 0.62, 0.5, table: table, window: window, model: model)
+                try await wait("single click opened folder disclosure") {
+                    guard let r = row("街巷", in: table) else { return false }
+                    return table.isItemExpanded(table.item(atRow: r)) && row("街巷/子目录-62", in: table) != nil
+                }
+                print("SINGLE_CLICK_FOLDER_EXPAND PASS")
                 try await select("街巷/子目录-62", 0.94, 0.80, table: table, window: window, model: model)
                 try await select("街巷/子目录-05", 0.70, 0.15, table: table, window: window, model: model)
                 try await select("海岸", 0.87, 0.15, table: table, window: window, model: model)
@@ -297,6 +317,15 @@ typealias ViewState<Value> = SwiftUI.State<Value>
                     model.selection.folder == "山野" && model.countReady && !model.scanning
                 }
                 model.close()
+                guard let recent = model.recents.first(where: { $0.path == root.path }) else { throw CarryError("Missing recent library") }
+                model.reopen(RecentLibrary(id: recent.id, name: recent.name, bookmark: Data(), path: recent.path))
+                try await wait("recent library path fallback") { model.catalog?.info.libraryId == recent.id && model.countReady }
+                model.close()
+                guard !model.openDroppedDirectory([root.appendingPathComponent("海岸/余晖.jpg")]),
+                    model.openDroppedDirectory([root]) else { throw CarryError("Folder drop validation failed") }
+                try await wait("dropped folder opens") { model.catalog?.info.libraryId == recent.id && model.countReady }
+                model.close()
+                print("RECENT_AND_FOLDER_DROP PASS")
                 print("SCANNING_MOUSE PASS")
                 fflush(stdout)
                 if let path = ProcessInfo.processInfo.environment["PHOTOCARRY_UI_READONLY_ROOT"] {

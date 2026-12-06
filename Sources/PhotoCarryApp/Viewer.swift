@@ -1,4 +1,5 @@
 import AVKit
+import QuickLook
 import SwiftUI
 
 #if canImport(PhotoCore)
@@ -11,7 +12,9 @@ struct Viewer: View {
     @ViewState private var photo: CGImage?
     @ViewState private var player: AVPlayer?
     @ViewState private var source: URL?
-    @ViewState private var failed = false
+    @ViewState private var renderedID: String?
+    @ViewState private var problem: String?
+    @ViewState private var quickLook: URL?
     @ViewState private var zoom: CGFloat = 1
     @ViewState private var pinchStart: CGFloat = 1
     @ViewState private var pan = CGSize.zero
@@ -38,6 +41,10 @@ struct Viewer: View {
                     Toggle("整理", isOn: $model.reviewMode).toggleStyle(.button).disabled(!model.canEdit)
                 #else
                     Button {
+                        if let source { NSWorkspace.shared.activateFileViewerSelecting([source]) }
+                    } label: { Image(systemName: "folder") }.disabled(renderedID != item.id || source == nil)
+                        .accessibilityLabel("在 Finder 中显示原件").help("在 Finder 中显示原件")
+                    Button {
                         NSApp.keyWindow?.toggleFullScreen(nil)
                     } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
@@ -49,20 +56,36 @@ struct Viewer: View {
                     Image(systemName: "info.circle")
                 }.accessibilityLabel("详细信息")
             }.padding(.horizontal, 15).padding(.vertical, 11)
-            ZStack {
-                Color.black
-                if let player, item.isVideo {
-                    VideoPlayer(player: player).id(item.id)
-                } else if let photo {
-                    Image(decorative: photo, scale: 1).resizable().scaledToFit().scaleEffect(zoom).offset(pan)
-                } else if failed {
+            Rectangle().fill(.black).overlay {
+                if renderedID == item.id, let problem {
                     VStack(spacing: 10) {
-                        Image(systemName: "photo.badge.exclamationmark").font(.largeTitle)
-                        Text(item.missing ? "原件已缺失" : "此媒体无法预览").foregroundStyle(.secondary)
-                    }
-                } else {
-                    ProgressView().tint(.white)
-                }
+                        Image(systemName: "exclamationmark.triangle").font(.title)
+                        Text(problem).multilineTextAlignment(.center)
+                        if let source {
+                            HStack {
+                                Button("系统快速查看") { quickLook = source }
+                                #if os(macOS)
+                                Button("显示原件") { NSWorkspace.shared.activateFileViewerSelecting([source]) }
+                                #endif
+                            }.buttonStyle(.bordered)
+                        }
+                    }.padding(16).foregroundStyle(.white)
+                } else if renderedID == item.id, let player, let active = player.currentItem, item.isVideo {
+                    VideoPlayer(player: player).id(item.id)
+                        .onReceive(active.publisher(for: \.status)) { status in
+                            if status == .failed, model.viewed?.id == item.id {
+                                problem = "视频解码失败。" + (active.error?.localizedDescription ?? "可用其他播放器打开原件。")
+                                player.pause()
+                            }
+                        }
+                        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime, object: active)) { notice in
+                            if model.viewed?.id == item.id {
+                                problem = (notice.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription ?? "播放中断，请检查硬盘连接或使用其他播放器。"
+                            }
+                        }
+                } else if renderedID == item.id, let photo {
+                    Image(decorative: photo, scale: 1).resizable().scaledToFit().scaleEffect(zoom).offset(pan)
+                } else { ProgressView().tint(.white) }
             }
             .clipped().contentShape(Rectangle())
             .gesture(drag, including: item.isVideo ? .subviews : .all)
@@ -84,7 +107,7 @@ struct Viewer: View {
                     startPan = .zero
                 }
             }
-            if model.showInfo {
+            if model.showInfo, renderedID == item.id {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(item.relativePath).font(.callout.weight(.medium)).textSelection(.enabled)
                     Text(
@@ -126,7 +149,7 @@ struct Viewer: View {
                 }
             }.padding(.horizontal, 14).padding(.vertical, 11)
         }
-        .background(Color(white: 0.085)).foregroundStyle(.white).environment(\.colorScheme, .dark)
+        .background(.bar).foregroundStyle(.primary).quickLookPreview($quickLook)
         .buttonStyle(.borderless)
         .focusable().focused($focused)
         #if os(macOS)
@@ -146,23 +169,37 @@ struct Viewer: View {
             photo = Thumbnails.shared.cached(item, in: catalog)
             source = nil
             prefetch?.cancel()
-            failed = false
+            renderedID = item.id
+            problem = nil
+            quickLook = nil
             zoom = 1
             pinchStart = 1
             pan = .zero
             startPan = .zero
             companions = []
             let id = item.id
-            let url = try? await offMain { try catalog.sourceURL(item.relativePath) }
-            guard !Task.isCancelled, model.viewed?.id == id else { return }
-            source = url
-            if item.isVideo, let url, !item.missing {
-                player = AVPlayer(url: url)
-            } else {
-                let image = await Thumbnails.shared.image(item, in: catalog, pixels: 3200)
+            do {
+                let url = try await offMain { try catalog.sourceURL(item.relativePath) }
                 guard !Task.isCancelled, model.viewed?.id == id else { return }
-                if let image { photo = image }
-                failed = photo == nil
+                source = url
+                try await offMain { try catalog.checkPreviewSource(url) }
+                guard !Task.isCancelled, model.viewed?.id == id else { return }
+                if item.isVideo {
+                    let asset = AVURLAsset(url: url)
+                    let playable = (try? await asset.load(.isPlayable)) == true
+                    let tracks = try? await asset.loadTracks(withMediaType: .video)
+                    guard playable, tracks?.isEmpty == false else { throw CarryError("系统找不到可播放的视频轨道。文件可能不完整，或使用了系统不支持的编码。") }
+                    guard !Task.isCancelled, model.viewed?.id == id else { return }
+                    player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+                } else {
+                    let image = await Thumbnails.shared.image(item, in: catalog, pixels: 3200)
+                    guard !Task.isCancelled, model.viewed?.id == id else { return }
+                    guard let image else { throw CarryError("系统无法解码此图像。文件内容可能损坏，或编码不受支持。") }
+                    photo = image
+                }
+            } catch {
+                guard !Task.isCancelled, model.viewed?.id == id else { return }
+                problem = error.localizedDescription
             }
             if let rs = try? await offMain({ try catalog.resources(for: id) }), !Task.isCancelled { companions = rs }
             if let idx = model.media.firstIndex(where: { $0.id == id }), model.media.indices.contains(idx + 1) {
@@ -247,12 +284,12 @@ struct Viewer: View {
                 model.mark(.favorite)
             } label: {
                 Label("收藏", systemImage: item.favorite ? "heart.fill" : "heart")
-            }.foregroundStyle(item.favorite ? .pink : .white)
+            }.foregroundStyle(item.favorite ? Color.pink : Color.primary)
             Button {
                 model.mark(.keep)
             } label: {
                 Label("保留", systemImage: "checkmark.circle")
-            }.foregroundStyle(item.review == "keep" ? .mint : .white)
+            }.foregroundStyle(item.review == "keep" ? Color.accentColor : Color.primary)
             if item.review == "pending" {
                 Button {
                     model.mark(.restore)
