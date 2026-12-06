@@ -30,6 +30,8 @@ struct ShellView: View {
                                 Viewer(model: model, item: item, catalog: cat)
                             }
                         }.clipped()
+                            .navigationTitle(model.viewed?.name ?? model.title)
+                            .navigationSubtitle(model.viewed.map { $0.folder.isEmpty ? model.catalog?.info.libraryName ?? "" : $0.folder } ?? model.countLabel)
                     }
                 #else
                     TabView(selection: $model.mobileTab) {

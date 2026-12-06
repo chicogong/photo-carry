@@ -73,7 +73,7 @@ typealias ViewState<Value> = SwiftUI.State<Value>
         }
         let t = Date()
         try click(point, table: table, window: window)
-        try await wait("clicked folder selected and matching page published") {
+        try await wait("matching folder page (row \(index), x \(x), y \(y), received selection \(model.selection.folder == path), original outline \(table.window === window))") {
             model.selection.folder == path && !model.loadingPage
         }
         let shown = Date()
@@ -228,7 +228,7 @@ typealias ViewState<Value> = SwiftUI.State<Value>
             do {
                 try await Task.sleep(nanoseconds: 500_000_000)
                 try capture(host, out.appendingPathComponent("welcome.png"))
-                for i in 0..<65 {
+                for i in 0..<160 {
                     try FileManager.default.createDirectory(
                         at: root.appendingPathComponent(String(format: "街巷/子目录-%02d", i)),
                         withIntermediateDirectories: true)
@@ -285,6 +285,12 @@ typealias ViewState<Value> = SwiftUI.State<Value>
                 }
                 print("SINGLE_CLICK_FOLDER_EXPAND PASS")
                 try await select("街巷/子目录-62", 0.94, 0.80, table: table, window: window, model: model)
+                let distant = "街巷/子目录-99"
+                model.change(.all, folder: distant)
+                try await wait("restore off-page folder without reading every earlier sibling") {
+                    guard let index = row(distant, in: table) else { return false }
+                    return table.selectedRow == index && table.numberOfRows < 150
+                }
                 try await select("街巷/子目录-05", 0.70, 0.15, table: table, window: window, model: model)
                 try await select("海岸", 0.87, 0.15, table: table, window: window, model: model)
                 try await wait("folder navigation") { model.media.count == 3 }

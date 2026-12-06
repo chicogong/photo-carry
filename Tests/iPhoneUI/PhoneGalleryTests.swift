@@ -13,6 +13,13 @@ final class PhoneGalleryTests: XCTestCase {
 
         let movie = app.buttons["海岸短片.mov"]
         XCTAssertTrue(movie.waitForExistence(timeout: 30))
+        let navigationBar = app.navigationBars.firstMatch
+        let firstRowInView = NSPredicate { _, _ in
+            movie.isHittable && movie.frame.minY >= navigationBar.frame.maxY - 2
+                && movie.frame.minX >= 0 && movie.frame.maxX <= app.frame.maxX
+        }
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: firstRowInView, object: app)], timeout: 8), .completed,
+            "first tile \(movie.frame), navigation bar \(navigationBar.frame)")
         attach(app, "示例网格")
         movie.tap()
         let summary = app.staticTexts["video-summary"]

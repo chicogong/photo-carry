@@ -110,6 +110,15 @@ struct RecentLibrary: Codable, Identifiable {
     var canEdit: Bool { catalog != nil && catalog?.readOnly == false && !migrating }
     var title: String { selection.folder.map { ($0 as NSString).lastPathComponent } ?? selection.shelf.title }
 
+    var countLabel: String {
+        guard countReady, !checkingLinks || total > 0 else { return "正在读取…" }
+        var text = "\(total.formatted()) 个项目"
+        if selection.shelf == .pending {
+            text += " · " + ByteCountFormatter.string(fromByteCount: pendingBytes, countStyle: .file)
+        }
+        return checkingLinks ? text + " · 正在读取" : text
+    }
+
     private let readOnlySession: Bool
     init(readOnly: Bool = false) { readOnlySession = readOnly }
 

@@ -6,6 +6,7 @@
     #endif
     private final class LocationOutlineView: NSOutlineView {
         var revealDirectory: ((String) -> Void)?
+        var choose: ((FolderOutline.Node) -> Void)?
         override func menu(for event: NSEvent) -> NSMenu? {
             let row = row(at: convert(event.locationInWindow, from: nil))
             guard row >= 0, let node = item(atRow: row) as? FolderOutline.Node, let path = node.path else { return nil }
@@ -16,6 +17,26 @@
             return menu
         }
         @objc private func reveal(_ sender: NSMenuItem) { if let path = sender.representedObject as? String { revealDirectory?(path) } }
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            // Row labels, symbols and trailing whitespace all belong to the native outline.
+            super.hitTest(point) == nil ? nil : self
+        }
+
+        // Capture the represented folder on mouse-down. A scan may insert rows before mouse-up.
+        override func mouseDown(with event: NSEvent) {
+            let point = convert(event.locationInWindow, from: nil)
+            let index = row(at: point)
+            guard index >= 0, let node = item(atRow: index) as? FolderOutline.Node,
+                !(isExpandable(node) && frameOfOutlineCell(atRow: index).contains(point))
+            else { super.mouseDown(with: event); return }
+            if node.path == "" {
+                if isItemExpanded(node) { collapseItem(node) } else { expandItem(node) }
+            } else if delegate?.outlineView?(self, shouldSelectItem: node) != false {
+                window?.makeFirstResponder(self)
+                selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+                choose?(node)
+            }
+        }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     }
 
@@ -52,8 +73,6 @@
             table.allowsEmptySelection = true
             table.dataSource = context.coordinator
             table.delegate = context.coordinator
-            table.target = context.coordinator
-            table.action = #selector(Coordinator.clicked(_:))
             table.setAccessibilityLabel("图库位置")
             let scroll = NSScrollView()
             scroll.drawsBackground = false
@@ -61,6 +80,7 @@
             scroll.autohidesScrollers = true
             scroll.documentView = table
             if let outline = table as? LocationOutlineView {
+                outline.choose = { [weak coordinator = context.coordinator] node in coordinator?.activate(node) }
                 outline.revealDirectory = { [weak model] path in model?.showFolder(path) }
             }
             table.reloadData()
@@ -84,6 +104,7 @@
             var children: [Node]?
             var expandable = false
             var limit = 128
+            var requestedChild: String?
             init(_ title: String, path: String? = nil, shelf: Shelf? = nil, parent: Node? = nil) {
                 self.title = title
                 self.path = path
@@ -119,13 +140,14 @@
             func load(_ node: Node) {
                 guard let path = node.path, loading.insert(path).inserted else { return }
                 let cap = node.limit
+                let requestedChild = node.requestedChild
                 let requestedRevision = revision
                 let previous = (node.children ?? []).compactMap(\.path)
                 Task { [weak self] in
                     guard let self else { return }
                     defer {
                         loading.remove(path)
-                        if requestedRevision != revision || cap != node.limit { load(node) }
+                        if requestedRevision != revision || cap != node.limit || requestedChild != node.requestedChild { load(node) }
                     }
                     do {
                         let (items, more) = try await offMain { [catalog] in
@@ -135,7 +157,7 @@
                             if more {
                                 // An insertion before the page boundary can push a visible row out of the SQL window.
                                 let inPage = Set(data.map(\.path))
-                                for pinned in previous where !inPage.contains(pinned) {
+                                for pinned in Set(previous + [requestedChild].compactMap { $0 }) where !inPage.contains(pinned) {
                                     if let row = try catalog.folderChild(pinned) { data.append(row) }
                                 }
                             }
@@ -148,7 +170,11 @@
                         let nextByPath = Dictionary(items.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
                         let retained = previous.compactMap { nextByPath[$0] }
                         let ordered = retained + items.filter { indexed[$0.path] == nil }
-                        var next = ordered.prefix(cap).map { item -> Node in
+                        var visibleRows = Array(ordered.prefix(cap))
+                        if let requestedChild, let target = nextByPath[requestedChild], !visibleRows.contains(where: { $0.path == requestedChild }) {
+                            visibleRows.append(target)
+                        }
+                        var next = visibleRows.map { item -> Node in
                             let child =
                                 indexed[item.path]
                                 ?? Node((item.path as NSString).lastPathComponent, path: item.path, parent: node)
@@ -209,8 +235,9 @@
                             break
                         }
                         guard let child = children.first(where: { $0.path != nil && $0.title == part }) else {
-                            if let last = children.last, last.path == nil, !loading.contains(parent.path ?? "") {
-                                parent.limit += 128
+                            let key = [parent.path ?? "", String(part)].filter { !$0.isEmpty }.joined(separator: "/")
+                            if children.last?.path == nil, parent.requestedChild != key {
+                                parent.requestedChild = key
                                 load(parent)
                             }
                             break
@@ -261,15 +288,7 @@
                 guard !updating, let node = table.item(atRow: table.selectedRow) as? Node else { return }
                 activate(node)
             }
-            @objc func clicked(_ sender: NSOutlineView) {
-                guard sender.clickedRow >= 0, let node = sender.item(atRow: sender.clickedRow) as? Node else { return }
-                if node === group {
-                    if sender.isItemExpanded(node) { sender.collapseItem(node) } else { sender.expandItem(node) }
-                } else if sender.clickedRow == sender.selectedRow {
-                    activate(node)
-                }
-            }
-            private func activate(_ node: Node) {
+            func activate(_ node: Node) {
                 if node !== group, node.expandable, !table.isItemExpanded(node) { table.expandItem(node) }
                 guard node !== group, !matches(node, model.selection) || model.viewed != nil else { return }
                 if let shelf = node.shelf {

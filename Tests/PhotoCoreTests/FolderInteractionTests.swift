@@ -165,3 +165,49 @@ import Testing
     }
     #expect(try catalog.position(id: "10", in: scope, nearPageAt: 0) == nil)
 }
+
+@Test func folderPagesMergeShortcutsInGlobalOrder() throws {
+    let fixture = try Fixture()
+    defer { fixture.remove() }
+    let catalog = try Catalog(root: fixture.url)
+    try catalog.db.script("""
+        WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<299)
+        INSERT INTO assets(id,path,folder,name,stem,kind,size,mtime,inode,seen,taken)
+        SELECT printf('%d',x),printf('%s/%03d.jpg',CASE x%3 WHEN 0 THEN 'Other' WHEN 1 THEN 'A/Child' ELSE 'A' END,x),
+               CASE x%3 WHEN 0 THEN 'Other' WHEN 1 THEN 'A/Child' ELSE 'A' END,printf('%03d.jpg',x),'img','photo',100,1,x,'fixture',1600000000+(x%13)
+        FROM n;
+        INSERT INTO folder_links SELECT 'A',path FROM assets WHERE CAST(id AS INTEGER)%5=0;
+        INSERT INTO folder_links SELECT 'A/Child',path FROM assets WHERE CAST(id AS INTEGER)%7=0;
+        UPDATE assets SET owner='6' WHERE id='0';
+        UPDATE assets SET missing=1 WHERE id='105';
+        """)
+    var scope = Selection()
+    scope.folder = "A"
+    for order in Order.allCases {
+        scope.order = order
+        // A search for "/" matches every relative path here and exercises the general SQL implementation.
+        var reference = scope
+        reference.search = "/"
+        let expected = try catalog.page(reference, limit: 1000)
+        #expect(try catalog.count(scope) == expected.count)
+        for offset in [0, 4, 120, expected.count - 2, 1025] {
+            #expect(try catalog.page(scope, offset: offset, limit: 24) == Array(expected.dropFirst(offset).prefix(24)))
+        }
+    }
+}
+
+@Test func dominantFolderCountHandlesAdjacentSiblingNames() throws {
+    let fixture = try Fixture()
+    defer { fixture.remove() }
+    let catalog = try Catalog(root: fixture.url)
+    try catalog.db.script("""
+        WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<1200)
+        INSERT INTO assets(id,path,folder,name,stem,kind,size,mtime,inode,seen,taken)
+        SELECT printf('%d',x),printf('%s/%d.jpg',folder,x),folder,'p.jpg','p','photo',1,1,x,'test',1
+        FROM (SELECT x,CASE x WHEN 0 THEN 'A.' WHEN 1 THEN 'A-z' WHEN 2 THEN 'Z' WHEN 3 THEN '0' WHEN 4 THEN 'A' ELSE 'A/Inner' END AS folder FROM n);
+        UPDATE assets SET missing=1 WHERE id='5';
+        """)
+    var scope = Selection()
+    scope.folder = "A"
+    #expect(try catalog.count(scope) == 1196)
+}

@@ -145,41 +145,49 @@ extension Catalog {
         }
         return (source + " WHERE " + terms.joined(separator: " AND "), args)
     }
-    // Seek directly into a leaf's date index. For a broad subtree the first global window
-    // often contains a full page. Falling back to the complete range preserves the exact order.
-    private func folderPage(_ folder: String, order: Order, offset: Int, limit: Int) throws -> [Asset] {
+    // Resolve shortcuts by primary key and exclude originals already in the subtree.
+    private func externalLinks(_ folder: String) -> (from: String, args: [SQL]) {
+        let bounds: [SQL] = [.text(folder + "/"), .text(folder + "0")]
+        let from = """
+             FROM (SELECT DISTINCT coalesce(b.owner,b.id) AS id FROM folder_links l
+                CROSS JOIN assets b ON b.path=l.target
+                WHERE (l.folder=? OR (l.folder>=? AND l.folder<?))
+                AND (b.owner IS NOT NULL OR b.path<? OR b.path>=?)) link
+             CROSS JOIN assets a ON a.id=link.id
+             WHERE a.owner IS NULL AND a.kind!='sidecar' AND a.missing=0 AND (a.path<? OR a.path>=?)
+            """
+        return (from, [.text(folder)] + bounds + bounds + bounds)
+    }
+
+    private func folderPage(_ folder: String, order: Order, offset: Int, limit: Int, links: Bool, connection: Database) throws -> [Asset] {
         let visible = "owner IS NULL AND kind!='sidecar' AND missing=0"
         let sort = order == .newest ? "taken DESC,path" : "taken ASC,path DESC"
         let finalOrder = order == .newest ? "a.taken DESC,a.path" : "a.taken ASC,a.path DESC"
+        let bounds: [SQL] = [.text(folder + "/"), .text(folder + "0")]
+        let tail: [SQL] = [.int(Int64(limit)), .int(Int64(offset))]
+        let extra = links ? externalLinks(folder) : nil
         func materialize(_ sql: String, _ args: [SQL]) throws -> [Asset] {
             let query =
-                "WITH page AS MATERIALIZED (" + sql + ") SELECT " + fields
+                "WITH page AS MATERIALIZED (" + sql + " ORDER BY " + sort + " LIMIT ? OFFSET ?) SELECT " + fields
                 + " FROM page JOIN assets a ON a.path=page.path LEFT JOIN flags f ON f.id=a.id ORDER BY " + finalOrder
-            return try reader.run(query, args).map(Asset.init)
+            return try connection.run(query, args + tail).map(Asset.init)
         }
-        let bounds: [SQL] = [.text(folder + "/"), .text(folder + "0")]
-        // Old or interrupted indexes may be missing directory rows. Check the media index itself.
-        let descendants = try reader.run(
-            "SELECT 1 FROM assets INDEXED BY asset_folder_timeline WHERE " + visible
-                + " AND folder>=? AND folder<? LIMIT 1", bounds)
-        let tail: [SQL] = [.int(Int64(limit)), .int(Int64(offset))]
         let base = "SELECT path,taken FROM assets INDEXED BY asset_folder_timeline WHERE " + visible
-        if descendants.isEmpty {
-            return try materialize(
-                base + " AND folder=? ORDER BY " + sort + " LIMIT ? OFFSET ?", [.text(folder)] + tail)
-        }
-        if offset <= 1024 - limit {
-            let pool =
-                "SELECT path,taken FROM assets INDEXED BY asset_timeline WHERE " + visible + " ORDER BY " + sort
-                + " LIMIT ?"
-            let result = try materialize(
-                "SELECT path,taken FROM (" + pool + ") WHERE path>=? AND path<? ORDER BY " + sort + " LIMIT ? OFFSET ?",
-                [.int(Int64(2 * (offset + limit)))] + bounds + tail)
+        let nested = try connection.run(
+            "SELECT 1 FROM assets INDEXED BY asset_folder_timeline WHERE " + visible + " AND folder>=? AND folder<? LIMIT 1", bounds)
+        if !nested.isEmpty, offset <= 1024 - limit {
+            // A full page from the leading global window already has the exact final order.
+            let pool = "SELECT path,taken FROM assets INDEXED BY asset_timeline WHERE " + visible + " ORDER BY " + sort + " LIMIT ?"
+            let inScope = "path>=? AND path<?" + (extra.map { " OR path IN (SELECT a.path" + $0.from + ")" } ?? "")
+            let result = try materialize("SELECT path,taken FROM (" + pool + ") WHERE " + inScope,
+                [.int(Int64(2 * (offset + limit)))] + bounds + (extra?.args ?? []))
             if result.count == limit { return result }
         }
-        return try materialize(
-            base + " AND folder=? UNION ALL " + base + " AND folder>=? AND folder<? ORDER BY " + sort
-                + " LIMIT ? OFFSET ?", [.text(folder)] + bounds + tail)
+        var query = base + " AND folder=?"
+        var args: [SQL] = [.text(folder)]
+        if !nested.isEmpty { query += " UNION ALL " + base + " AND folder>=? AND folder<?"; args += bounds }
+        if let extra { query += " UNION ALL SELECT a.path,a.taken" + extra.from; args += extra.args }
+        return try materialize(query, args)
     }
     private func plainFolder(_ s: Selection) -> String? {
         guard s.shelf == .all, s.search.isEmpty, s.month.isEmpty, let folder = s.folder, !folder.isEmpty else {
@@ -197,8 +205,8 @@ extension Catalog {
         }
     }
     private func fetchPage(_ s: Selection, offset: Int, limit: Int, links: Bool, connection: Database) throws -> [Asset] {
-        if !links, let folder = plainFolder(s), s.order != .name {
-            return try folderPage(folder, order: s.order, offset: offset, limit: limit)
+        if let folder = plainFolder(s), s.order != .name {
+            return try folderPage(folder, order: s.order, offset: offset, limit: limit, links: links, connection: connection)
         }
         let (from, args) = predicate(s, links: links)
         let ordering: String
@@ -217,14 +225,30 @@ extension Catalog {
         let connection = links && readOnly ? linkDB : statistics
         return try connection.cachedCount(s) { try fetchCount(s, links: links, connection: connection) }
     }
+    private func directCount(in folder: String) throws -> Int {
+        let visible = "owner IS NULL AND kind!='sidecar' AND missing=0"
+        let source = " FROM assets INDEXED BY asset_folder_timeline WHERE " + visible + " AND "
+        let bounds: [SQL] = [.text(folder), .text(folder + "/"), .text(folder + "0")]
+        let inside = source + "folder=? UNION ALL SELECT 1" + source + "folder>=? AND folder<?"
+        if !folder.contains("/"),
+            try !statistics.run("SELECT 1 FROM (SELECT 1" + inside + ") LIMIT 1 OFFSET 1024", bounds).isEmpty {
+            // Large top-level folders often contain almost the entire disk. Count their complement
+            // in bounded index ranges and get the global total from the smaller month index.
+            let outside = source + "folder<? UNION ALL SELECT 1" + source + "folder>? AND folder<? UNION ALL SELECT 1" + source + "folder>=?"
+            let sql = "WITH excluded AS MATERIALIZED (SELECT 1" + outside + " LIMIT 1025) "
+                + "SELECT (SELECT count(*) FROM assets INDEXED BY asset_month WHERE " + visible
+                + ") - count(*) FROM excluded HAVING count(*)<=1024"
+            if let n = try statistics.run(sql, [bounds[0]] + bounds).first { return Int(n[0].integer) }
+        }
+        let rows = try statistics.run("SELECT count(*)" + source + "folder=? UNION ALL SELECT count(*)" + source + "folder>=? AND folder<?", bounds)
+        return rows.reduce(0) { $0 + Int($1[0].integer) }
+    }
     private func fetchCount(_ s: Selection, links: Bool, connection: Database) throws -> Int {
-        if !links, let folder = plainFolder(s) {
-            let base =
-                "SELECT count(*) FROM assets INDEXED BY asset_folder_timeline WHERE owner IS NULL AND kind!='sidecar' AND missing=0 AND "
-            let rows = try statistics.run(
-                base + "folder=? UNION ALL " + base + "folder>=? AND folder<?",
-                [.text(folder), .text(folder + "/"), .text(folder + "0")])
-            return rows.reduce(0) { $0 + Int($1[0].integer) }
+        if let folder = plainFolder(s) {
+            let direct = try directCount(in: folder)
+            guard links else { return direct }
+            let extra = externalLinks(folder)
+            return direct + Int(try connection.run("SELECT count(*)" + extra.from, extra.args)[0][0].integer)
         }
         let (from, args) = predicate(s, monthIndex: s.shelf == .all && s.folder == nil, links: links)
         let counted =

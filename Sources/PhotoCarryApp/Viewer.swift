@@ -61,7 +61,7 @@ struct Viewer: View {
                                 player.pause()
                             }
                         }
-                        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime, object: active)) { notice in
+                        .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.failedToPlayToEndTimeNotification, object: active)) { notice in
                             if model.viewed?.id == item.id {
                                 problem = (notice.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription ?? "播放中断，请检查硬盘连接或使用其他播放器。"
                             }

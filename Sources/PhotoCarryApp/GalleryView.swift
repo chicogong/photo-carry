@@ -13,10 +13,6 @@ struct GalleryView: View {
     @ViewState private var showTimeline = false
     @ViewState private var months: [String]?
     @ViewState private var restorePrompt = false
-    #if !os(macOS)
-        @ViewState private var baseDensity: Double?
-        @ViewState private var firstVisibleID: String?
-    #endif
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             #if os(macOS)
@@ -32,41 +28,7 @@ struct GalleryView: View {
                 if model.media.isEmpty {
                     emptyState
                 } else {
-                    GeometryReader { geometry in
-                        ScrollView {
-                            LazyVGrid(
-                                columns: [GridItem(.adaptive(minimum: min(CGFloat(model.density), max(76, (geometry.size.width - 2 * GalleryLayout.inset - GalleryLayout.gap) / 2))), spacing: GalleryLayout.gap)],
-                                spacing: GalleryLayout.gap
-                            ) {
-                                ForEach(model.media) { item in
-                                    if let cat = model.catalog {
-                                        Button {
-                                            model.view(item)
-                                        } label: {
-                                            ThumbnailCell(
-                                                item: item, cat: cat, selected: item.id == model.selectedID,
-                                                returnedFromPreview: cat.source.isCloud && model.viewed == nil && item.id == model.selectedID)
-                                        }.buttonStyle(.plain).id(item.id).accessibilityLabel(item.name)
-                                    }
-                                }
-                            }.scrollTargetLayout()
-                        }.contentMargins(.horizontal, GalleryLayout.inset, for: .scrollContent)
-                        .scrollPosition(id: $firstVisibleID, anchor: .top)
-                        .onChange(of: firstVisibleID) { _, id in
-                            guard model.viewed == nil, let id, model.topVisibleID != id else { return }
-                            model.topVisibleID = id
-                            model.persist()
-                        }.onChange(of: model.scrollRequest, initial: true) { _, request in
-                            if let request { firstVisibleID = request.id }
-                        }.simultaneousGesture(
-                            MagnificationGesture().onChanged { v in
-                                if baseDensity == nil { baseDensity = model.density }
-                                model.density = min(250, max(76, (baseDensity ?? 150) * v))
-                            }.onEnded { _ in
-                                baseDensity = nil
-                                model.persist()
-                            })
-                    }
+                    PhoneGrid(model: model).id(model.selection.key + "-\(model.offset)")
                 }
             #endif
             if model.scanning || model.paused || !model.notice.isEmpty || model.total > model.pageSize || model.catalog?.readOnly == true || model.lastExport != nil {
@@ -108,7 +70,7 @@ struct GalleryView: View {
         .searchable(text: $model.findText, prompt: "搜索文件名或路径")
         .onChange(of: model.findText) { _, text in model.search(text) }
         .navigationTitle(model.title)
-        .navigationSubtitle(countLabel)
+        .navigationSubtitle(model.countLabel)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
@@ -135,14 +97,6 @@ struct GalleryView: View {
                 }
             }
         }
-    }
-    private var countLabel: String {
-        guard model.countReady, !model.checkingLinks || model.total > 0 else { return "正在读取…" }
-        var text = "\(model.total.formatted()) 个项目"
-        if model.selection.shelf == .pending {
-            text += " · " + ByteCountFormatter.string(fromByteCount: model.pendingBytes, countStyle: .file)
-        }
-        return model.checkingLinks ? text + " · 正在读取" : text
     }
     private var reviewShelf: Bool { [.favorites, .pending].contains(model.selection.shelf) }
 
@@ -261,48 +215,98 @@ struct GalleryView: View {
         #endif
     }
 }
-    struct ThumbnailCell: View {
-        let item: Asset
-        let cat: Catalog
-        let selected: Bool
-        let returnedFromPreview: Bool
-        @ViewState private var img: CGImage?
-        var body: some View {
-            Rectangle().fill(.quaternary).aspectRatio(1, contentMode: .fit).overlay {
-                GeometryReader { geo in
-                    ZStack {
-                        if let img = img ?? Thumbnails.shared.cached(item, in: cat) {
-                            Image(decorative: img, scale: 1).resizable().scaledToFill().frame(
-                                width: geo.size.width, height: geo.size.height
-                            ).clipped()
-                        } else {
-                            VStack(spacing: 5) {
-                                Image(systemName: item.missing ? "externaldrive.badge.exclamationmark"
-                                    : cat.source.isCloud ? "icloud" : (item.isVideo ? "film" : "photo"))
-                                if cat.source.isCloud { Text(item.name).font(.caption2).lineLimit(2).multilineTextAlignment(.center) }
-                            }.padding(5).foregroundStyle(.secondary)
+#if os(iOS)
+private struct PhoneGrid: View {
+    @ObservedObject var model: LibraryModel
+    @ViewState private var baseDensity: Double?
+    @ViewState private var firstVisibleID: String?
+    var body: some View {
+        GeometryReader { geometry in
+            ScrollView {
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: min(CGFloat(model.density), max(76, (geometry.size.width - 2 * GalleryLayout.inset - GalleryLayout.gap) / 2))), spacing: GalleryLayout.gap)],
+                    spacing: GalleryLayout.gap
+                ) {
+                    ForEach(model.media) { item in
+                        if let cat = model.catalog {
+                            Button {
+                                model.view(item)
+                            } label: {
+                                ThumbnailCell(
+                                    item: item, cat: cat, selected: item.id == model.selectedID,
+                                    returnedFromPreview: cat.source.isCloud && model.viewed == nil && item.id == model.selectedID)
+                            }.buttonStyle(.plain).id(item.id).accessibilityLabel(item.name)
                         }
-                    }.frame(width: geo.size.width, height: geo.size.height)
-                }
-            }.overlay(alignment: .bottomLeading) {
-                HStack(spacing: 4) {
-                    if item.isVideo { Image(systemName: "play.fill") }
-                    if item.favorite { Image(systemName: "heart.fill") }
-                    if !item.review.isEmpty {
-                        Image(systemName: item.review == "pending" ? "tray.fill" : "checkmark.circle.fill")
                     }
-                }.font(.caption2.bold()).foregroundStyle(.white).shadow(radius: 2).padding(6)
-            }.clipped().overlay {
-                if selected { Rectangle().strokeBorder(.tint, lineWidth: 3) }
-            }.task(id: "\(item.id)-\(item.modified)-\(returnedFromPreview)") {
-                img = Thumbnails.shared.cached(item, in: cat)
-                guard img == nil else { return }
-                if item.isVideo || item.size > 24 * 1024 * 1024 {
-                    try? await Task.sleep(for: .milliseconds(100))
-                    guard !Task.isCancelled else { return }
+                }.scrollTargetLayout()
+            }.contentMargins(.horizontal, GalleryLayout.inset, for: .scrollContent)
+            .scrollPosition(id: $firstVisibleID)
+            .onChange(of: firstVisibleID) { _, id in
+                guard model.viewed == nil, let id, model.topVisibleID != id else { return }
+                model.topVisibleID = id
+                model.persist()
+            }.onChange(of: model.scrollRequest, initial: true) { _, request in
+                guard let request else { return }
+                // A fresh scroll view already starts inside the system navigation safe area.
+                if request.id != model.media.first?.id || firstVisibleID != nil {
+                    firstVisibleID = request.id
                 }
-                let image = await Thumbnails.shared.image(item, in: cat)
-                if !Task.isCancelled { img = image }
+            }.simultaneousGesture(
+                MagnificationGesture().onChanged { v in
+                    if baseDensity == nil { baseDensity = model.density }
+                    model.density = min(250, max(76, (baseDensity ?? 150) * v))
+                }.onEnded { _ in
+                    baseDensity = nil
+                    model.persist()
+                })
+        }
+        .clipped()
+    }
+}
+#endif
+
+struct ThumbnailCell: View {
+    let item: Asset
+    let cat: Catalog
+    let selected: Bool
+    let returnedFromPreview: Bool
+    @ViewState private var img: CGImage?
+    var body: some View {
+        Rectangle().fill(.quaternary).aspectRatio(1, contentMode: .fit).overlay {
+            GeometryReader { geo in
+                ZStack {
+                    if let img = img ?? Thumbnails.shared.cached(item, in: cat) {
+                        Image(decorative: img, scale: 1).resizable().scaledToFill().frame(
+                            width: geo.size.width, height: geo.size.height
+                        ).clipped()
+                    } else {
+                        VStack(spacing: 5) {
+                            Image(systemName: item.missing ? "externaldrive.badge.exclamationmark"
+                                : cat.source.isCloud ? "icloud" : (item.isVideo ? "film" : "photo"))
+                            if cat.source.isCloud { Text(item.name).font(.caption2).lineLimit(2).multilineTextAlignment(.center) }
+                        }.padding(5).foregroundStyle(.secondary)
+                    }
+                }.frame(width: geo.size.width, height: geo.size.height)
             }
+        }.overlay(alignment: .bottomLeading) {
+            HStack(spacing: 4) {
+                if item.isVideo { Image(systemName: "play.fill") }
+                if item.favorite { Image(systemName: "heart.fill") }
+                if !item.review.isEmpty {
+                    Image(systemName: item.review == "pending" ? "tray.fill" : "checkmark.circle.fill")
+                }
+            }.font(.caption2.bold()).foregroundStyle(.white).shadow(radius: 2).padding(6)
+        }.clipped().overlay {
+            if selected { Rectangle().strokeBorder(.tint, lineWidth: 3) }
+        }.task(id: "\(item.id)-\(item.modified)-\(returnedFromPreview)") {
+            img = Thumbnails.shared.cached(item, in: cat)
+            guard img == nil else { return }
+            if item.isVideo || item.size > 24 * 1024 * 1024 {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled else { return }
+            }
+            let image = await Thumbnails.shared.image(item, in: cat)
+            if !Task.isCancelled { img = image }
         }
     }
+}
