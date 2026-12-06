@@ -28,8 +28,14 @@ struct GalleryView: View {
                     } label: {
                         Label("在 Finder 中打开", systemImage: "folder")
                     }.help(reviewShelf ? "查看硬盘上的「" + model.selection.shelf.title + "」快捷方式" : "在 Finder 中打开当前位置")
+                #else
+                    timeline.labelStyle(.iconOnly)
+                    options
                 #endif
-            }.font(.subheadline).padding(.horizontal, 12).padding(.vertical, 8)
+            }.font(.subheadline).padding(.horizontal, 12)
+            #if os(macOS)
+            .padding(.vertical, 8)
+            #endif
             if reviewShelf {
                 VStack(alignment: .leading, spacing: 7) {
                     if model.selection.shelf == .pending {
@@ -136,13 +142,14 @@ struct GalleryView: View {
         .onChange(of: model.findText) { _, text in model.search(text) }
         #if os(iOS)
         .navigationTitle(model.title).navigationBarTitleDisplayMode(.inline)
-        #endif
+        #else
         .toolbar {
             if model.viewed == nil {
                 ToolbarItem { timeline }
                 ToolbarItem { options }
             }
         }
+        #endif
         .confirmationDialog("恢复所有待删除标记？", isPresented: $restorePrompt) {
             Button("恢复全部") {
                 model.writeAction("已恢复全部标记") { cat in
@@ -169,7 +176,7 @@ struct GalleryView: View {
         Button {
             showTimeline.toggle()
         } label: {
-            Label(model.selection.month.isEmpty ? "时间线" : model.selection.month, systemImage: "calendar")
+            Label(model.selection.month.isEmpty ? "时间线" : model.selection.month, systemImage: "calendar").phoneTapTarget()
         }.buttonStyle(.borderless).fixedSize().popover(isPresented: $showTimeline) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
@@ -242,8 +249,8 @@ struct GalleryView: View {
                 }
             #endif
         } label: {
-            Image(systemName: "slider.horizontal.3").font(.title3).frame(width: 28, height: 28)
-        }.accessibilityLabel("图库选项")
+            Label("图库选项", systemImage: "slider.horizontal.3").labelStyle(.iconOnly).phoneTapTarget()
+        }
     }
 }
 #if !os(macOS)
