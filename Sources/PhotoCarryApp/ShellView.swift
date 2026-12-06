@@ -1,3 +1,4 @@
+import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -99,12 +100,21 @@ struct ShellView: View {
     }
 }
 struct WelcomeView: View {
+    private static let artwork: CGImage? = {
+        guard let url = Bundle.main.url(forResource: "Brand", withExtension: "png"),
+            let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+    }()
+
     @ObservedObject var model: LibraryModel
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 HStack(spacing: 14) {
-                    Image("Brand", bundle: .main).resizable().scaledToFit().frame(width: 60, height: 60).accessibilityHidden(true)
+                    if let artwork = Self.artwork {
+                        Image(decorative: artwork, scale: 1).resizable().scaledToFit()
+                            .frame(width: 60, height: 60).accessibilityHidden(true)
+                    }
                     VStack(alignment: .leading, spacing: 3) {
                         Text("PhotoCarry").font(.largeTitle.bold())
                         Text("随身硬盘相册").font(.headline).foregroundStyle(.secondary)
