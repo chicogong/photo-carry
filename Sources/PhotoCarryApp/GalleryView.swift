@@ -69,9 +69,9 @@ struct GalleryView: View {
         }.background(.background)
         .searchable(text: $model.findText, prompt: "搜索文件名或路径")
         .onChange(of: model.findText) { _, text in model.search(text) }
+        #if os(iOS)
         .navigationTitle(model.title)
         .navigationSubtitle(model.countLabel)
-        #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .toolbar {

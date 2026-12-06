@@ -99,12 +99,12 @@ struct RecentLibrary: Codable, Identifiable {
 
         func openLibraryBesideApp(_ bundle: URL) async {
             guard !checkedNeighbor, !opening, catalog == nil else { return }
-            checkedNeighbor = true
             let token = openingToken
             let root = bundle.deletingLastPathComponent()
-            guard let info = try? await offMain({ try Catalog.libraryInfo(at: root) }),
-                !Task.isCancelled, openingToken == token, !opening, catalog == nil else { return }
-            open(root, expectedID: info.libraryId)
+            let info = try? await offMain { try Catalog.libraryInfo(at: root) }
+            guard !Task.isCancelled, !checkedNeighbor, openingToken == token, !opening, catalog == nil else { return }
+            checkedNeighbor = true
+            if let info { open(root, expectedID: info.libraryId) }
         }
     #endif
     var canEdit: Bool { catalog != nil && catalog?.readOnly == false && !migrating }

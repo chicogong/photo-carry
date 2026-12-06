@@ -144,9 +144,9 @@ struct Viewer: View {
             }.labelStyle(.iconOnly).padding(.horizontal, GalleryLayout.inset).padding(.vertical, 6)
         }
         .background(.bar).foregroundStyle(.primary).quickLookPreview($quickLook)
+        #if os(iOS)
         .navigationTitle(item.name)
         .navigationSubtitle(item.folder.isEmpty ? catalog.info.libraryName : item.folder)
-        #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .toolbar {
