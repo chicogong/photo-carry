@@ -77,18 +77,19 @@ typealias ViewState<Value> = SwiftUI.State<Value>
             model.selection.folder == path && !model.loadingPage
         }
         let shown = Date()
+        try await wait("directory total") { model.countReady }
+        let counted = Date()
         if let cat = model.catalog, !model.media.allSatisfy({ $0.relativePath.hasPrefix(path + "/") }) {
-            let scope = model.selection, ids = model.media.prefix(3).map(\.id)
-            let valid = try await offMain { try ids.allSatisfy { try cat.position(id: $0, in: scope) != nil } }
+            let scope = model.selection, offset = model.offset, ids = model.media.prefix(3).map(\.id)
+            let valid = try await offMain { try ids.allSatisfy { try cat.position(id: $0, in: scope, nearPageAt: offset) != nil } }
             guard valid else { throw CarryError("Folder displayed unrelated originals") }
         }
-        try await wait("directory total") { model.countReady }
         guard table.selectedRow == row(path, in: table) else {
             throw CarryError("Highlight and selected folder differ")
         }
         print(
             "MOUSE_TO_PAGE_MS", Int(shown.timeIntervalSince(t) * 1000), "WITH_COUNT",
-            Int(Date().timeIntervalSince(t) * 1000))
+            Int(counted.timeIntervalSince(t) * 1000))
         fflush(stdout)
     }
     @MainActor static func expand(_ path: String, table: NSOutlineView, window: NSWindow) async throws {

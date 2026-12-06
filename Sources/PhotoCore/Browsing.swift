@@ -180,7 +180,7 @@ extension Catalog {
             let pool = "SELECT path,taken FROM assets INDEXED BY asset_timeline WHERE " + visible + " ORDER BY " + sort + " LIMIT ?"
             let inScope = "path>=? AND path<?" + (extra.map { " OR path IN (SELECT a.path" + $0.from + ")" } ?? "")
             let result = try materialize("SELECT path,taken FROM (" + pool + ") WHERE " + inScope,
-                [.int(Int64(2 * (offset + limit)))] + bounds + (extra?.args ?? []))
+                [.int(Int64(max(1024, 4 * (offset + limit))))] + bounds + (extra?.args ?? []))
             if result.count == limit { return result }
         }
         var query = base + " AND folder=?"
