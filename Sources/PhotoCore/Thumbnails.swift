@@ -20,7 +20,13 @@ public final class Thumbnails: @unchecked Sendable {
         return q
     }()
     private let memory = NSCache<NSString, CGImage>()
-    private init() { memory.totalCostLimit = 96 * 1024 * 1024 }
+    private init() {
+        #if os(iOS)
+        memory.totalCostLimit = 48 * 1024 * 1024
+        #else
+        memory.totalCostLimit = 96 * 1024 * 1024
+        #endif
+    }
 
     private func key(_ asset: Asset, _ catalog: Catalog, _ pixels: Int) -> String {
         "\(catalog.info.libraryId)-\(asset.id)-\(asset.modified.bitPattern)-\(asset.size)-\(pixels)"
@@ -181,46 +187,51 @@ extension Catalog {
     /// Only the current viewer calls this. Cancellation releases a coordinated read waiting on the provider.
     public func preparePreview(_ path: String) async throws -> URL {
         let coordinator = NSFileCoordinator()
-        return try await withTaskCancellationHandler {
-            try await Task.detached(priority: .userInitiated) {
-                try Task.checkCancellation()
-                let url = try self.sourceURL(path)
-                if self.source.isCloud {
-                    let values = try? url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey])
-                    let placeholder = url.deletingLastPathComponent().appendingPathComponent("." + url.lastPathComponent + ".icloud")
-                    if values?.ubiquitousItemDownloadingStatus == .notDownloaded {
-                        try Disk.fm.startDownloadingUbiquitousItem(at: url)
-                    } else if try Disk.node(url) == nil, try Disk.node(placeholder) != nil {
-                        do { try Disk.fm.startDownloadingUbiquitousItem(at: url) }
-                        catch { try Disk.fm.startDownloadingUbiquitousItem(at: placeholder) }
-                    }
-                    var outcome: Result<URL, Error>?
-                    var error: NSError?
-                    coordinator.coordinate(readingItemAt: url, options: .withoutChanges, error: &error) { available in
-                        outcome = Result {
-                            try self.checkPreviewSource(available)
-                            let file = try FileHandle(forReadingFrom: available)
-                            defer { try? file.close() }
-                            guard try file.read(upToCount: 1)?.isEmpty == false else { throw CarryError("原件尚未下载完成。") }
-                            return available
-                        }
-                    }
-                    if let error { throw error }
-                    guard let outcome else { throw CarryError("文件提供方暂时无法读取原件，请检查网络后重试。") }
-                    return try outcome.get()
+        let worker = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let url = try self.sourceURL(path)
+            if self.source.isCloud {
+                let values = try? url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey])
+                let placeholder = url.deletingLastPathComponent().appendingPathComponent("." + url.lastPathComponent + ".icloud")
+                if values?.ubiquitousItemDownloadingStatus == .notDownloaded {
+                    try Disk.fm.startDownloadingUbiquitousItem(at: url)
+                } else if try Disk.node(url) == nil, try Disk.node(placeholder) != nil {
+                    do { try Disk.fm.startDownloadingUbiquitousItem(at: url) }
+                    catch { try Disk.fm.startDownloadingUbiquitousItem(at: placeholder) }
                 }
-                try self.checkPreviewSource(url)
-                return url
-            }.value
-        } onCancel: { coordinator.cancel() }
+                try Task.checkCancellation()
+                var outcome: Result<URL, Error>?
+                var error: NSError?
+                coordinator.coordinate(readingItemAt: url, options: .withoutChanges, error: &error) { available in
+                    outcome = Result {
+                        try self.checkPreviewSource(available)
+                        let file = try FileHandle(forReadingFrom: available)
+                        defer { try? file.close() }
+                        guard try file.read(upToCount: 1)?.isEmpty == false else { throw CarryError("原件尚未下载完成。") }
+                        return available
+                    }
+                }
+                if let error { throw error }
+                guard let outcome else { throw CarryError("文件提供方暂时无法读取原件，请检查网络后重试。") }
+                return try outcome.get()
+            }
+            try self.checkPreviewSource(url)
+            return url
+        }
+        return try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            worker.cancel()
+            coordinator.cancel()
+        }
     }
 }
 
-func coordinatedRead<T>(_ url: URL, _ action: (URL) throws -> T) throws -> T {
+func coordinatedRead<T>(_ url: URL, options: NSFileCoordinator.ReadingOptions = .withoutChanges, _ action: (URL) throws -> T) throws -> T {
     #if os(iOS)
         var result: Result<T, Error>?
         var error: NSError?
-        NSFileCoordinator().coordinate(readingItemAt: url, options: .withoutChanges, error: &error) { newURL in
+        NSFileCoordinator().coordinate(readingItemAt: url, options: options, error: &error) { newURL in
             result = Result { try action(newURL) }
         }
         if let error { throw error }

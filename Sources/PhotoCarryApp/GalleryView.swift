@@ -75,7 +75,8 @@ struct GalleryView: View {
                                                 model.view(item)
                                             } label: {
                                                 ThumbnailCell(
-                                                    item: item, cat: cat, selected: item.id == model.selectedID)
+                                                    item: item, cat: cat, selected: item.id == model.selectedID,
+                                                    returnedFromPreview: cat.source.isCloud && model.viewed == nil && item.id == model.selectedID)
                                             }.buttonStyle(.plain).id(item.id).accessibilityLabel(item.name)
                                         }
                                     }
@@ -246,6 +247,7 @@ struct GalleryView: View {
         let item: Asset
         let cat: Catalog
         let selected: Bool
+        let returnedFromPreview: Bool
         @ViewState private var img: CGImage?
         var body: some View {
             Rectangle().fill(.quaternary.opacity(0.65)).aspectRatio(1, contentMode: .fit).overlay {
@@ -274,7 +276,7 @@ struct GalleryView: View {
                 }.font(.caption2.bold()).foregroundStyle(.white).shadow(radius: 2).padding(6)
             }.clipShape(RoundedRectangle(cornerRadius: 5)).overlay {
                 if selected { RoundedRectangle(cornerRadius: 5).strokeBorder(.tint, lineWidth: 3) }
-            }.task(id: "\(item.id)-\(item.modified)") {
+            }.task(id: "\(item.id)-\(item.modified)-\(returnedFromPreview)") {
                 img = nil
                 let image = await Thumbnails.shared.image(item, in: cat)
                 if !Task.isCancelled { img = image }

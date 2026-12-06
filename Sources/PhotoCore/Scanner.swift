@@ -123,9 +123,17 @@ private struct DirectoryInventory {
     let stamp: Double
     let children: [String]
     let files: [FileStamp]
-    init(root: URL, path: String, libraryID: UUID, source: FolderSource) throws {
+    static func read(_ catalog: Catalog, path: String) throws -> Self {
+        let dir = try Disk.child(catalog.root, path)
+        if catalog.source.isCloud {
+            return try coordinatedRead(dir, options: .immediatelyAvailableMetadataOnly) {
+                try Self(dir: $0, path: path, libraryID: catalog.info.libraryId, source: catalog.source)
+            }
+        }
+        return try Self(dir: dir, path: path, libraryID: catalog.info.libraryId, source: catalog.source)
+    }
+    private init(dir: URL, path: String, libraryID: UUID, source: FolderSource) throws {
         self.path = path
-        let dir = try Disk.child(root, path)
         let keys: Set<URLResourceKey> = [
             .isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey, .contentModificationDateKey, .fileSizeKey,
             .fileIdentifierKey,
@@ -357,7 +365,7 @@ extension Catalog {
                 let path = row[0].string
                 let priority = row[1].integer
                 let inv: DirectoryInventory
-                do { inv = try DirectoryInventory(root: root, path: path, libraryID: info.libraryId, source: source) } catch {
+                do { inv = try DirectoryInventory.read(self, path: path) } catch {
                     try checkConnection()
                     warnings += 1
                     try db.transaction {

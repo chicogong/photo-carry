@@ -32,10 +32,26 @@ final class PhoneGalleryTests: XCTestCase {
         app.tabBars.buttons["文件夹"].tap()
         app.buttons["切换图库"].tap()
         app.buttons["关闭图库"].tap()
-        let recent = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "recent-")).first
+        let recent = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "recent-")).firstMatch
         XCTAssertTrue(recent.waitForExistence(timeout: 8))
         recent.tap()
         XCTAssertTrue(app.buttons["暮色灯塔.jpg"].waitForExistence(timeout: 12))
+    }
+
+    func testSystemFolderPicker() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        defer { attach(app, "文件夹选择器") }
+        for title in ["打开硬盘或本机文件夹", "打开 iCloud 云盘文件夹"] {
+            let open = app.buttons[title]
+            XCTAssertTrue(open.waitForExistence(timeout: 10))
+            open.tap()
+            let cancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["取消", "Cancel", "关闭", "Close"])).firstMatch
+            XCTAssertTrue(cancel.waitForExistence(timeout: 12), app.debugDescription)
+            attach(app, title)
+            cancel.tap()
+        }
     }
 
     private func attach(_ app: XCUIApplication, _ name: String) {

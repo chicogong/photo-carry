@@ -92,7 +92,14 @@ public enum FolderSource: String, Codable, Sendable {
         guard isCloud else { return folder }
         let base = try cacheDirectory ?? Disk.fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
             appropriateFor: nil, create: create).appendingPathComponent("PhotoCarry/CloudLibraries")
-        let key = SHA256.hash(data: Data(folder.standardizedFileURL.path.utf8)).map { String(format: "%02x", $0) }.joined()
+        let values = try? folder.resourceValues(forKeys: [.volumeUUIDStringKey, .fileIdentifierKey])
+        let identity: String
+        if let volume = values?.volumeUUIDString, let file = values?.fileIdentifier, file != 0 {
+            identity = volume + "/" + String(file)
+        } else {
+            identity = folder.standardizedFileURL.path
+        }
+        let key = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
         let location = base.appendingPathComponent(key, isDirectory: true)
         if create { try Disk.fm.createDirectory(at: location, withIntermediateDirectories: true) }
         return location
@@ -226,7 +233,7 @@ public final class Catalog: @unchecked Sendable {
             if !source.isCloud, access != .existingReadOnly, Disk.fm.isWritableFile(atPath: url.path) {
                 coordinator.coordinate(writingItemAt: url, options: .forMerging, error: &providerError, byAccessor: openFolder)
             } else {
-                coordinator.coordinate(readingItemAt: url, options: .immediatelyAvailableMetadataOnly, error: &providerError, byAccessor: openFolder)
+                coordinator.coordinate(readingItemAt: url, options: source.isCloud ? .immediatelyAvailableMetadataOnly : .withoutChanges, error: &providerError, byAccessor: openFolder)
             }
             if let providerError { throw providerError }
             guard let outcome else { throw CarryError("文件提供方未返回可用目录。") }
