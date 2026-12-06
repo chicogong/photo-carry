@@ -141,7 +141,12 @@ private final class TestScrollEvent: NSEvent {
         return view.subviews.lazy.compactMap { anchor(in: $0) }.first
     }
 
-    @MainActor static func scrollDown(in view: NSView, window: NSWindow, inverted: Bool) throws {
+    @MainActor static func scrollDown(in view: NSView, window: NSWindow, inverted: Bool) async throws {
+        if !window.isKeyWindow {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            try await wait("test window accepts physical input") { window.isKeyWindow }
+        }
         guard let anchor = anchor(in: view), anchor.bounds.height > 100 else { throw CarryError("Missing preview gesture region") }
         for (phase, dy) in [(NSEvent.Phase.began, 0), (.changed, 80), (.ended, 0)] {
             let event = TestScrollEvent()
@@ -379,7 +384,7 @@ private final class TestScrollEvent: NSEvent {
                 }
                 for inverted in [true, false] {
                     try await wait("gesture anchor mounted") { anchor(in: host)?.bounds.height ?? 0 > 100 }
-                    try scrollDown(in: host, window: window, inverted: inverted)
+                    try await scrollDown(in: host, window: window, inverted: inverted)
                     try await wait("two fingers down return to current thumbnail") { model.viewed == nil && model.selectedID == item.id }
                     guard model.bookmark?.id == item.id else { throw CarryError("Lost folder bookmark") }
                     model.resumeBookmark()
