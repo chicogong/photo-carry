@@ -331,14 +331,15 @@ extension Catalog {
     }
     @discardableResult public func undo() throws -> String? {
         try requireWrite()
-        let id: String? = try db.transaction {
-            guard let r = try db.run("SELECT op,id FROM history ORDER BY seq DESC LIMIT 1").first else { return nil }
-            try db.run("INSERT OR REPLACE INTO flags SELECT id,favorite,review FROM history WHERE op=?", [r[0]])
-            try db.run("DELETE FROM history WHERE op=?", [r[0]])
-            return r[1].string
+        let restored: (id: String, single: Bool)? = try db.transaction {
+            guard let row = try db.run("SELECT op,id FROM history ORDER BY seq DESC LIMIT 1").first else { return nil }
+            try db.run("INSERT OR REPLACE INTO flags SELECT id,favorite,review FROM history WHERE op=?", [row[0]])
+            try db.run("DELETE FROM history WHERE op=?", [row[0]])
+            return (row[1].string, try db.run("SELECT changes()")[0][0].integer == 1)
         }
-        if id != nil { try refreshReviewFolders() }
-        return id
+        guard let restored else { return nil }
+        try refreshReviewFolders(assetID: restored.single ? restored.id : nil)
+        return restored.id
     }
     public func preferences(_ key: String) throws -> LocationPrefs {
         guard let text = try reader.run("SELECT value FROM prefs WHERE scope=?", [.text(key)]).first?[0].string else {

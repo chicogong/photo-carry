@@ -11,6 +11,7 @@ struct Viewer: View {
     let catalog: Catalog
     @ViewState private var photo: CGImage?
     @ViewState private var player: AVPlayer?
+    @ViewState private var videoDetails = [String]()
     @ViewState private var source: URL?
     @ViewState private var renderedID: String?
     @ViewState private var problem: String?
@@ -24,38 +25,30 @@ struct Viewer: View {
     @FocusState private var focused: Bool
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 13) {
-                Button {
-                    model.viewed = nil
-                } label: {
-                    Image(systemName: "chevron.backward").frame(width: 24, height: 28)
-                }.accessibilityLabel("返回图库")
-                VStack(alignment: .leading) {
-                    Text(item.name).font(.headline).lineLimit(1)
-                    Text(item.folder.isEmpty ? catalog.info.libraryName : item.folder).font(.caption).foregroundStyle(
-                        .secondary
-                    ).lineLimit(1)
-                }
-                Spacer()
+            HStack(spacing: 8) {
+                viewerButton("返回图库", "chevron.backward") { model.viewed = nil }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.name).font(.headline).foregroundStyle(.primary).lineLimit(1).truncationMode(.middle)
+                    if item.isVideo {
+                        Text(([fileSize] + (renderedID == item.id ? videoDetails : [])).joined(separator: " · "))
+                            .monospacedDigit().lineLimit(1).accessibilityIdentifier("video-summary")
+                    } else {
+                        Text(item.folder.isEmpty ? catalog.info.libraryName : item.folder)
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                }.font(.caption).foregroundStyle(.secondary)
+                Spacer(minLength: 4)
                 #if os(iOS)
                     Toggle("整理", isOn: $model.reviewMode).toggleStyle(.button).disabled(!model.canEdit)
                 #else
-                    Button {
+                    viewerButton("在 Finder 中显示原件", "folder") {
                         if let source { NSWorkspace.shared.activateFileViewerSelecting([source]) }
-                    } label: { Image(systemName: "folder") }.disabled(renderedID != item.id || source == nil)
-                        .accessibilityLabel("在 Finder 中显示原件").help("在 Finder 中显示原件")
-                    Button {
-                        NSApp.keyWindow?.toggleFullScreen(nil)
-                    } label: {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                    }.help("全屏")
+                    }.disabled(renderedID != item.id || source == nil)
+                    viewerButton("全屏", "arrow.up.left.and.arrow.down.right") { NSApp.keyWindow?.toggleFullScreen(nil) }
                 #endif
-                Button {
-                    model.showInfo.toggle()
-                } label: {
-                    Image(systemName: "info.circle")
-                }.accessibilityLabel("详细信息")
-            }.padding(.horizontal, 15).padding(.vertical, 11)
+                viewerButton("详细信息", model.showInfo ? "info.circle.fill" : "info.circle") { model.showInfo.toggle() }
+            }.padding(.horizontal, 12).padding(.vertical, 6)
+            Divider()
             Rectangle().fill(.black).overlay {
                 if renderedID == item.id, let problem {
                     VStack(spacing: 10) {
@@ -69,7 +62,7 @@ struct Viewer: View {
                                 #endif
                             }.buttonStyle(.bordered)
                         }
-                    }.padding(16).foregroundStyle(.white)
+                    }.padding(16).foregroundStyle(.white).environment(\.colorScheme, .dark)
                 } else if renderedID == item.id, let player, let active = player.currentItem, item.isVideo {
                     VideoPlayer(player: player).id(item.id)
                         .onReceive(active.publisher(for: \.status)) { status in
@@ -107,11 +100,12 @@ struct Viewer: View {
                     startPan = .zero
                 }
             }
+            Divider()
             if model.showInfo, renderedID == item.id {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(item.relativePath).font(.callout.weight(.medium)).textSelection(.enabled)
                     Text(
-                        "\(item.captureDate.formatted())  ·  \(ByteCountFormatter.string(fromByteCount:item.size,countStyle:.file))"
+                        "\(item.captureDate.formatted())  ·  \(fileSize)"
                     )
                     if let lat = item.latitude, let lon = item.longitude {
                         Text(String(format: "GPS  %.5f, %.5f", lat, lon))
@@ -147,7 +141,7 @@ struct Viewer: View {
                     }
                     actions
                 }
-            }.padding(.horizontal, 14).padding(.vertical, 11)
+            }.padding(.horizontal, 12).padding(.vertical, 9)
         }
         .background(.bar).foregroundStyle(.primary).quickLookPreview($quickLook)
         .buttonStyle(.borderless)
@@ -176,21 +170,28 @@ struct Viewer: View {
             pinchStart = 1
             pan = .zero
             startPan = .zero
-            companions = []
+            videoDetails = []
             let id = item.id
             do {
-                let url = try await offMain { try catalog.sourceURL(item.relativePath) }
+                let (url, check) = try await offMain {
+                    let url = try catalog.sourceURL(item.relativePath)
+                    return (url, Result { try catalog.checkPreviewSource(url) })
+                }
                 guard !Task.isCancelled, model.viewed?.id == id else { return }
                 source = url
-                try await offMain { try catalog.checkPreviewSource(url) }
-                guard !Task.isCancelled, model.viewed?.id == id else { return }
+                try check.get()
                 if item.isVideo {
-                    let asset = AVURLAsset(url: url)
-                    let playable = (try? await asset.load(.isPlayable)) == true
-                    let tracks = try? await asset.loadTracks(withMediaType: .video)
-                    guard playable, tracks?.isEmpty == false else { throw CarryError("系统找不到可播放的视频轨道。文件可能不完整，或使用了系统不支持的编码。") }
+                    let movie = AVURLAsset(url: url)
+                    async let playable = movie.load(.isPlayable)
+                    async let tracks = movie.loadTracks(withMediaType: .video)
+                    guard (try? await playable) == true, let track = (try? await tracks)?.first else {
+                        throw CarryError("系统找不到可播放的视频轨道。文件可能不完整，或使用了系统不支持的编码。")
+                    }
                     guard !Task.isCancelled, model.viewed?.id == id else { return }
-                    player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+                    player = AVPlayer(playerItem: AVPlayerItem(asset: movie))
+                    let details = await Self.summary(for: movie, track: track)
+                    guard !Task.isCancelled, model.viewed?.id == id else { return }
+                    videoDetails = details
                 } else {
                     let image = await Thumbnails.shared.image(item, in: catalog, pixels: 3200)
                     guard !Task.isCancelled, model.viewed?.id == id else { return }
@@ -201,8 +202,7 @@ struct Viewer: View {
                 guard !Task.isCancelled, model.viewed?.id == id else { return }
                 problem = error.localizedDescription
             }
-            if let rs = try? await offMain({ try catalog.resources(for: id) }), !Task.isCancelled { companions = rs }
-            if let idx = model.media.firstIndex(where: { $0.id == id }), model.media.indices.contains(idx + 1) {
+            if !item.isVideo, let idx = model.media.firstIndex(where: { $0.id == id }), model.media.indices.contains(idx + 1) {
                 let next = model.media[idx + 1]
                 if !next.isVideo {
                     prefetch = Task {
@@ -212,6 +212,13 @@ struct Viewer: View {
                     }
                 }
             }
+        }
+        .task(id: model.showInfo ? item.id : nil) {
+            companions = []
+            guard model.showInfo else { return }
+            let id = item.id
+            if let resources = try? await offMain({ try catalog.resources(for: id) }),
+                !Task.isCancelled, model.viewed?.id == id { companions = resources }
         }
         .onKeyPress { key in
             switch key.key {
@@ -238,6 +245,36 @@ struct Viewer: View {
             return .handled
         }
     }
+    private var fileSize: String { ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file) }
+
+    private static func summary(for movie: AVURLAsset, track: AVAssetTrack) async -> [String] {
+        async let duration = try? movie.load(.duration)
+        async let geometry = try? track.load(.naturalSize, .preferredTransform)
+        var details = [String]()
+        if let seconds = await duration?.seconds, seconds.isFinite, seconds >= 0, seconds < Double(Int32.max) {
+            let time = Duration.seconds(Int(seconds.rounded()))
+            details.append(time.formatted(.time(pattern: seconds >= 3600 ? .hourMinuteSecond : .minuteSecond)))
+        }
+        if let (size, transform) = await geometry {
+            let displayed = CGRect(origin: .zero, size: size).applying(transform).standardized.size
+            if displayed.width > 0, displayed.height > 0, displayed.width < 100_000, displayed.height < 100_000 {
+                details.append("\(Int(displayed.width.rounded())) × \(Int(displayed.height.rounded()))")
+            }
+        }
+        return details
+    }
+
+    private func viewerButton(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
+        #if os(macOS)
+            let side: CGFloat = 28
+        #else
+            let side: CGFloat = 44
+        #endif
+        return Button(action: action) {
+            Image(systemName: symbol).frame(width: side, height: side).contentShape(Rectangle())
+        }.accessibilityLabel(title).help(title)
+    }
+
     var drag: some Gesture {
         DragGesture(minimumDistance: 18).onChanged { v in
             if zoom > 1 {
@@ -284,11 +321,11 @@ struct Viewer: View {
                 model.mark(.favorite)
             } label: {
                 Label("收藏", systemImage: item.favorite ? "heart.fill" : "heart")
-            }.foregroundStyle(item.favorite ? Color.pink : Color.primary)
+            }.foregroundStyle(item.favorite ? Color.accentColor : Color.primary)
             Button {
                 model.mark(.keep)
             } label: {
-                Label("保留", systemImage: "checkmark.circle")
+                Label("保留", systemImage: item.review == "keep" ? "checkmark.circle.fill" : "checkmark.circle")
             }.foregroundStyle(item.review == "keep" ? Color.accentColor : Color.primary)
             if item.review == "pending" {
                 Button {

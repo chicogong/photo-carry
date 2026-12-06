@@ -30,7 +30,7 @@ struct ShellView: View {
                             if let item = model.viewed, let cat = model.catalog {
                                 Viewer(model: model, item: item, catalog: cat)
                             }
-                        }.clipped().navigationTitle(model.viewed?.name ?? model.title)
+                        }.clipped().navigationTitle(model.title)
                     }
                 #else
                     TabView(selection: $model.mobileTab) {
@@ -96,18 +96,18 @@ struct ShellView: View {
             }
     }
 }
-struct BundledPhoto: View {
-    let path: String
+private struct BrandIcon: View {
+    #if os(macOS)
+        private static let artwork = NSImage(named: "Brand")
+    #else
+        private static let artwork = UIImage(named: "Brand")
+    #endif
     var body: some View {
-        if let url = Bundle.main.resourceURL?.appendingPathComponent(path) {
+        if let artwork = Self.artwork {
             #if os(macOS)
-                if let pic = NSImage(contentsOf: url) {
-                    Image(nsImage: pic).resizable().aspectRatio(contentMode: .fill)
-                }
+                Image(nsImage: artwork).resizable().scaledToFit()
             #else
-                if let pic = UIImage(contentsOfFile: url.path) {
-                    Image(uiImage: pic).resizable().aspectRatio(contentMode: .fill)
-                }
+                Image(uiImage: artwork).resizable().scaledToFit()
             #endif
         }
     }
@@ -118,8 +118,7 @@ struct WelcomeView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 HStack(spacing: 14) {
-                    BundledPhoto(path: "Brand.png").frame(width: 60, height: 60)
-                        .clipShape(RoundedRectangle(cornerRadius: 14)).accessibilityHidden(true)
+                    BrandIcon().frame(width: 60, height: 60).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 3) {
                         Text("PhotoCarry").font(.largeTitle.bold())
                         Text("随身硬盘相册").font(.headline).foregroundStyle(.secondary)

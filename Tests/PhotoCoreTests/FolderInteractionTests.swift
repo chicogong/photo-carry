@@ -96,3 +96,42 @@ import Testing
     try Catalog.verifyLocation(f.url, id: cat.info.libraryId)
     #expect(throws: CarryError.self) { try Catalog.verifyLocation(f.url, id: UUID()) }
 }
+
+@Test func portableCatalogReopensAtNewLocationAndProtectsReplacedDrive() throws {
+    let fixture = try Fixture()
+    defer { fixture.remove() }
+    let root = fixture.url.appendingPathComponent("First mount")
+    let moved = fixture.url.appendingPathComponent("Second mount")
+    _ = try fixture.put("First mount/Media/one.jpg")
+    _ = try fixture.put("First mount/Media/two.jpg")
+    _ = try fixture.put("First mount/PhotoCarry.app/Contents/Resources/demo.jpg")
+    #expect(throws: CarryError.self) { try Catalog(root: root, access: .existing) }
+    #expect(!fixture.fm.fileExists(atPath: root.appendingPathComponent(".photocarry").path))
+
+    let original = try Catalog(root: root)
+    try original.scan()
+    let photos = try original.page()
+    #expect(photos.count == 2)
+    for item in photos { try original.mark(item.id, .pending) }
+    _ = try original.reviewFolder(.pending)
+    try fixture.fm.moveItem(at: root, to: moved)
+    try fixture.fm.createDirectory(at: root, withIntermediateDirectories: false)
+    _ = try Catalog(root: root)
+    #expect(throws: CarryError.self) { try original.reviewFolder(.pending) }
+    #expect(!fixture.fm.fileExists(atPath: root.appendingPathComponent("PhotoCarry 整理").path))
+
+    let next = try Catalog(root: moved, access: .existing)
+    #expect(try Catalog.libraryInfo(at: moved).libraryId == original.info.libraryId)
+    let pending = try next.reviewFolder(.pending)
+    for file in photos {
+        let link = pending.appendingPathComponent(file.name)
+        #expect(try fixture.fm.destinationOfSymbolicLink(atPath: link.path) == "../../" + file.relativePath)
+        #expect(try Data(contentsOf: link) == Fixture.jpeg)
+    }
+    try next.restorePending()
+    try next.undo()
+    #expect(try fixture.fm.contentsOfDirectory(at: pending, includingPropertiesForKeys: nil, options: .skipsHiddenFiles).count == 2)
+    try next.mark(photos[0].id, .restore)
+    try next.undo()
+    #expect(try Data(contentsOf: pending.appendingPathComponent(photos[0].name)) == Fixture.jpeg)
+}

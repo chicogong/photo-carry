@@ -22,16 +22,16 @@ public final class Thumbnails: @unchecked Sendable {
     private let memory = NSCache<NSString, CGImage>()
     private init() { memory.totalCostLimit = 96 * 1024 * 1024 }
 
-    private func key(_ asset: Asset, _ catalog: Catalog, _ pixels: Int) -> NSString {
-        "\(catalog.info.libraryId)-\(asset.id)-\(asset.modified.bitPattern)-\(asset.size)-\(pixels)" as NSString
+    private func key(_ asset: Asset, _ catalog: Catalog, _ pixels: Int) -> String {
+        "\(catalog.info.libraryId)-\(asset.id)-\(asset.modified.bitPattern)-\(asset.size)-\(pixels)"
     }
     public func cached(_ asset: Asset, in catalog: Catalog, pixels: Int = 384) -> CGImage? {
-        memory.object(forKey: key(asset, catalog, pixels))
+        memory.object(forKey: key(asset, catalog, pixels) as NSString)
     }
     public func image(_ asset: Asset, in catalog: Catalog, pixels: Int = 384) async -> CGImage? {
         guard !Task.isCancelled else { return nil }
         let key = key(asset, catalog, pixels)
-        if let hit = memory.object(forKey: key) { return hit }
+        if let hit = memory.object(forKey: key as NSString) { return hit }
         let gate = DecodeGate()
         return await withTaskCancellationHandler(
             operation: {
@@ -39,6 +39,10 @@ public final class Thumbnails: @unchecked Sendable {
                     let operation = BlockOperation()
                     operation.addExecutionBlock { [weak operation] in
                         guard operation?.isCancelled == false else { return }
+                        if let hit = self.memory.object(forKey: key as NSString) {
+                            gate.finish(hit)
+                            return
+                        }
                         let img: CGImage? = autoreleasepool {
                             let cache = pixels <= 512 ? self.cacheURL(asset, catalog, pixels: pixels) : nil
                             if let url = cache, let source = CGImageSourceCreateWithURL(url as CFURL, nil),

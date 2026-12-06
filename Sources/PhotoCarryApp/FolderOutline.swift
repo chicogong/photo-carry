@@ -70,7 +70,6 @@
             table.outlineTableColumn = column
             table.headerView = nil
             table.style = .sourceList
-            table.selectionHighlightStyle = .sourceList
             table.backgroundColor = .clear
             table.rowHeight = 28
             table.intercellSpacing = .zero

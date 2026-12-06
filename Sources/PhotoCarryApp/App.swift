@@ -8,9 +8,14 @@ import SwiftUI
 typealias ViewState<Value> = SwiftUI.State<Value>
 
 @main struct PhotoCarryApplication: App {
-    @StateObject private var model = LibraryModel()
+    @StateObject private var model = LibraryModel(readOnly: CommandLine.arguments.contains("--read-only"))
     var body: some Scene {
-        WindowGroup("PhotoCarry") { ShellView(model: model) }
+        WindowGroup("PhotoCarry") {
+            ShellView(model: model)
+                #if os(macOS)
+                    .task { await model.openLibraryBesideApp(Bundle.main.bundleURL) }
+                #endif
+        }
             #if os(macOS)
                 .defaultSize(width: 1120, height: 740)
                 .commands {

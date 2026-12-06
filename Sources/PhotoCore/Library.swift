@@ -37,7 +37,7 @@ public enum Disk {
         }
         return parts
     }
-    static func isPackage(_ name: String) -> Bool {
+    public static func isPackage(_ name: String) -> Bool {
         let lower = name.lowercased()
         return [
             ".photoslibrary", ".photolibrary", ".app", ".bundle", ".framework", ".backupbundle", ".sparsebundle",
@@ -89,7 +89,7 @@ public final class Catalog: @unchecked Sendable {
     let management: URL
     private let scopedURL: URL
     private let scoped: Bool
-    public enum Access { case openOrCreate, existingReadOnly }
+    public enum Access { case openOrCreate, existing, existingReadOnly }
 
     public init(root selected: URL, access: Access = .openOrCreate) throws {
         scopedURL = selected
@@ -107,11 +107,7 @@ public final class Catalog: @unchecked Sendable {
         let dbURL = management.appendingPathComponent("catalog.sqlite")
         let fm = Disk.fm
         if try Disk.node(management) != nil {
-            try Disk.directory(management)
-            try Disk.regular(marker, managed: true)
-            guard let data = try? Data(contentsOf: marker),
-                let found = try? JSONDecoder().decode(LibraryInfo.self, from: data), found.schemaVersion == 1
-            else { throw CarryError("已有 .photocarry 目录无法识别。请选择正确的图库根目录。") }
+            let found = try Self.libraryInfo(at: root)
             info = found
             for file in ["catalog.sqlite", "catalog.sqlite-journal", "catalog.sqlite-wal", "catalog.sqlite-shm"] {
                 try Disk.regular(management.appendingPathComponent(file), managed: true)
@@ -193,7 +189,7 @@ public final class Catalog: @unchecked Sendable {
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             var outcome: Result<Catalog, Error>?
             var providerError: NSError?
-            if access == .openOrCreate, FileManager.default.isWritableFile(atPath: url.path) {
+            if access != .existingReadOnly, FileManager.default.isWritableFile(atPath: url.path) {
                 NSFileCoordinator().coordinate(writingItemAt: url, options: .forMerging, error: &providerError) {
                     coordinated in outcome = Result { try Catalog(root: coordinated, access: access) }
                 }
@@ -212,22 +208,28 @@ public final class Catalog: @unchecked Sendable {
     public func checkConnection() throws {
         try Disk.directory(root)
         if transient { return }
-        let file = management.appendingPathComponent("library.json")
-        try Disk.directory(management)
-        try Disk.regular(file, managed: true)
-        guard let found = try? JSONDecoder().decode(LibraryInfo.self, from: Data(contentsOf: file)),
-            found.libraryId == info.libraryId
-        else { throw CarryError("图库已断开或硬盘已更换。请重新连接并打开图库。") }
+        guard (try? Self.libraryInfo(at: root))?.libraryId == info.libraryId else {
+            throw CarryError("图库已断开或硬盘已更换。请重新连接并打开图库。")
+        }
     }
     func requireWrite() throws {
         guard !readOnly else { throw CarryError("该图库以只读方式打开。") }
         try checkConnection()
     }
+    public static func libraryInfo(at root: URL) throws -> LibraryInfo {
+        let management = root.appendingPathComponent(".photocarry", isDirectory: true)
+        let marker = management.appendingPathComponent("library.json")
+        try Disk.directory(management)
+        try Disk.regular(marker, managed: true)
+        guard let data = try? Data(contentsOf: marker),
+            let info = try? JSONDecoder().decode(LibraryInfo.self, from: data), info.schemaVersion == 1
+        else { throw CarryError("已有 .photocarry 目录无法识别。请选择正确的图库根目录。") }
+        return info
+    }
     public static func verifyLocation(_ url: URL, id: UUID) throws {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        let marker = url.appendingPathComponent(".photocarry/library.json")
-        guard let data = try? Data(contentsOf: marker), (try? JSONDecoder().decode(LibraryInfo.self, from: data))?.libraryId == id
+        guard (try? libraryInfo(at: url))?.libraryId == id
         else { throw CarryError("找不到这份图库。请接入原硬盘，或从“打开图库”重新选择原目录。") }
     }
     public func checkPreviewSource(_ url: URL) throws {

@@ -32,29 +32,36 @@ struct GalleryView: View {
                 }
                 Spacer(minLength: 4)
                 #if os(macOS)
-                    if [.favorites,.pending].contains(model.selection.shelf) {
-                        Button { model.showReviewFolder(model.selection.shelf) } label: {
-                            Label("在 Finder 中打开", systemImage: "folder")
-                        }.help("打开磁盘上的“" + model.selection.shelf.title + "”文件夹")
-                    } else {
-                        Button { model.showFolder(model.selection.folder) } label: {
-                            Label("在 Finder 中打开", systemImage: "folder")
-                        }.help("在 Finder 中打开当前位置")
-                    }
+                    Button {
+                        if reviewShelf { model.showReviewFolder(model.selection.shelf) }
+                        else { model.showFolder(model.selection.folder) }
+                    } label: {
+                        Label("在 Finder 中打开", systemImage: "folder")
+                    }.help(reviewShelf ? "查看硬盘上的「" + model.selection.shelf.title + "」快捷方式" : "在 Finder 中打开当前位置")
                 #else
                     timeline
                     options
                 #endif
             }.font(.subheadline).padding(.horizontal, 12).padding(.vertical, 8)
-            if model.selection.shelf == .pending {
-                HStack {
-                    Button("恢复全部标记") { restorePrompt = true }.disabled(model.total == 0 || !model.canEdit)
-                    Button("导出待处理清单") {
-                        model.writeAction(afterScan: true) { cat in
-                            "已保存 " + (try cat.exportManifest(pendingOnly: true)).lastPathComponent
+            if reviewShelf {
+                VStack(alignment: .leading, spacing: 7) {
+                    if model.selection.shelf == .pending {
+                        Text("待删除是可撤销的标记，原件保留在原目录。")
+                        HStack {
+                            Button("恢复全部标记") { restorePrompt = true }.disabled(model.total == 0 || !model.canEdit)
+                            Button("导出待处理清单") {
+                                model.writeAction(afterScan: true) { cat in
+                                    "已保存 " + (try cat.exportManifest(pendingOnly: true)).lastPathComponent
+                                }
+                            }.disabled(!model.canEdit)
                         }
-                    }.disabled(!model.canEdit)
-                }.font(.caption).padding(.horizontal, 18).padding(.bottom, 8)
+                    } else {
+                        #if os(macOS)
+                            Text("在 Finder 中打开，可查看硬盘上的收藏快捷方式。")
+                        #endif
+                    }
+                }.font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12).padding(.bottom, 8)
             }
             #if os(macOS)
                 GeometryReader { geometry in
@@ -168,6 +175,8 @@ struct GalleryView: View {
             }
         }
     }
+    private var reviewShelf: Bool { [.favorites, .pending].contains(model.selection.shelf) }
+
     @ViewBuilder private var emptyState: some View {
         if model.loadingPage || model.checkingLinks {
             ProgressView(model.checkingLinks ? "正在读取文件夹里的媒体捷径…" : "正在打开这一页…").frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -181,28 +190,28 @@ struct GalleryView: View {
     }
     private var timeline: some View {
         Button {
-                    showTimeline.toggle()
-                } label: {
-                    Label(model.selection.month.isEmpty ? "时间线" : model.selection.month, systemImage: "calendar")
-                }.buttonStyle(.borderless).fixedSize().popover(isPresented: $showTimeline) {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Button("所有月份") { chooseMonth("") }
-                            if let months {
-                                ForEach(months, id: \.self) { month in Button(month) { chooseMonth(month) } }
-                            } else {
-                                ProgressView().controlSize(.small)
-                            }
-                        }.buttonStyle(.borderless).padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                    }.frame(width: 150, height: 220).task {
-                        months = nil
-                        guard let cat = model.catalog else { return }
-                        let scope = model.selection
-                        if let result = try? await offMain({ try cat.months(scope) }), !Task.isCancelled {
-                            months = result
-                        }
+            showTimeline.toggle()
+        } label: {
+            Label(model.selection.month.isEmpty ? "时间线" : model.selection.month, systemImage: "calendar")
+        }.buttonStyle(.borderless).fixedSize().popover(isPresented: $showTimeline) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 4) {
+                    Button("所有月份") { chooseMonth("") }
+                    if let months {
+                        ForEach(months, id: \.self) { month in Button(month) { chooseMonth(month) } }
+                    } else {
+                        ProgressView().controlSize(.small)
                     }
+                }.buttonStyle(.borderless).padding(14).frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(width: 150, height: 220).task {
+                months = nil
+                guard let cat = model.catalog else { return }
+                let scope = model.selection
+                if let result = try? await offMain({ try cat.months(scope) }), !Task.isCancelled {
+                    months = result
                 }
+            }
+        }
     }
     private func chooseMonth(_ month: String) {
         model.selection.month = month

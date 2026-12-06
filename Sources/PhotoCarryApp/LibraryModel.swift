@@ -86,12 +86,28 @@ struct RecentLibrary: Codable, Identifiable {
     #if os(macOS)
         private var watcher: VolumeWatch?
         private var watchTask: Task<Void, Never>?
+        private var checkedNeighbor = false
+
+        func openLibraryBesideApp(_ bundle: URL) async {
+            guard !checkedNeighbor, !opening, catalog == nil else { return }
+            checkedNeighbor = true
+            let token = openingToken
+            let root = bundle.deletingLastPathComponent()
+            guard let info = try? await offMain({ try Catalog.libraryInfo(at: root) }),
+                !Task.isCancelled, openingToken == token, !opening, catalog == nil else { return }
+            open(root, expectedID: info.libraryId)
+        }
     #endif
     var canEdit: Bool { catalog != nil && catalog?.readOnly == false && !migrating }
     var title: String { selection.folder.map { ($0 as NSString).lastPathComponent } ?? selection.shelf.title }
 
-    func open(_ url: URL, access: Catalog.Access = .openOrCreate, expectedID: UUID? = nil) {
+    private let readOnlySession: Bool
+    init(readOnly: Bool = false) { readOnlySession = readOnly }
+
+    func open(_ url: URL, access requested: Catalog.Access = .openOrCreate, expectedID: UUID? = nil) {
         guard !migrating else { return }
+        let access: Catalog.Access = readOnlySession ? .existingReadOnly
+            : (expectedID != nil && requested == .openOrCreate ? .existing : requested)
         close()
         let token = UUID()
         openingToken = token
@@ -101,6 +117,7 @@ struct RecentLibrary: Codable, Identifiable {
                 let (cat, work) = try await offMain {
                     if let expectedID { try Catalog.verifyLocation(url, id: expectedID) }
                     let cat = try Catalog.openSelected(url, access: access)
+                    if let expectedID, cat.info.libraryId != expectedID { throw CarryError("硬盘已更换，请重新选择图库。") }
                     return (cat, try cat.startupWork())
                 }
                 guard openingToken == token else { return }
@@ -121,7 +138,7 @@ struct RecentLibrary: Codable, Identifiable {
                         }
                     }
                 #endif
-                if access == .openOrCreate { Task { await remember(url, cat: cat) } }
+                if access != .existingReadOnly { Task { await remember(url, cat: cat) } }
                 guard catalog === cat else { return }
                 let stored = UserDefaults.standard.string(forKey: locationKey) ?? "all|"
                 let parts = stored.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)

@@ -118,7 +118,7 @@ typealias ViewState<Value> = SwiftUI.State<Value>
         }
     }
     @MainActor static func playVideo(
-        at n: Int, grid: NSCollectionView, model: LibraryModel, host: NSView, window: NSWindow
+        at n: Int, grid: NSCollectionView, model: LibraryModel, host: NSView, window: NSWindow, screenshots: URL? = nil
     ) async throws {
         let video = model.media[n]
         let index = IndexPath(item: n, section: 0)
@@ -148,6 +148,19 @@ typealias ViewState<Value> = SwiftUI.State<Value>
         try await wait("video playback clock advanced") { active.currentTime().seconds > 0.12 && active.rate > 0 }
         press(" ", code: 49, window: window)
         try await wait("video paused") { active.timeControlStatus == .paused }
+        if let screenshots {
+            let original = window.appearance
+            defer { window.appearance = original }
+            for name in [NSAppearance.Name.aqua, .darkAqua] {
+                window.appearance = NSAppearance(named: name)
+                try await Task.sleep(for: .milliseconds(200))
+                guard host.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == name, !model.showInfo else {
+                    throw CarryError("Video appearance or default information visibility changed")
+                }
+                try capture(host, screenshots.appendingPathComponent("video-" + name.rawValue + ".png"))
+            }
+            print("NATIVE_VIDEO_LIGHT_DARK PASS")
+        }
         press("\u{1b}", code: 53, window: window)
         try await wait("video closed and released") { model.viewed == nil && active.currentItem == nil }
         print("VIDEO_PLAY_PAUSE_RETURN PASS"); fflush(stdout)
@@ -282,8 +295,9 @@ typealias ViewState<Value> = SwiftUI.State<Value>
                 guard let video = model.media.firstIndex(where: { $0.isVideo }) else {
                     throw CarryError("Missing sample video")
                 }
-                for _ in 0..<2 {
-                    try await playVideo(at: video, grid: grid, model: model, host: host, window: window)
+                for pass in 0..<2 {
+                    try await playVideo(at: video, grid: grid, model: model, host: host, window: window,
+                        screenshots: pass == 0 ? out : nil)
                 }
                 let addition = root.appendingPathComponent("山野/FSEvents.jpg")
                 try FileManager.default.copyItem(at: root.appendingPathComponent("山野/山脊晨光.jpg"), to: addition)

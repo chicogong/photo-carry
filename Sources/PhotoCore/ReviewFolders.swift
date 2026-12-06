@@ -38,6 +38,7 @@ extension Catalog {
     /// Materialize Finder links on demand. The registry limits cleanup to links we published.
     public func reviewFolder(_ shelf: Shelf) throws -> URL {
         guard shelf == .favorites || shelf == .pending else { throw CarryError("请选择收藏或待删除。") }
+        try checkConnection()
         if readOnly {
             guard let base = try reviewBase(create: false) else { throw CarryError("这份只读图库还没有整理文件夹。请在硬盘可写时打开一次。") }
             return try Disk.child(base, shelf.title)
@@ -53,6 +54,7 @@ extension Catalog {
     }
     func refreshReviewFolders(assetID: String? = nil) throws {
         guard let base = try reviewBase(create: false) else { return }
+        try checkConnection()
         do { try db.transaction { try reconcileLinks(base: base, assetID: assetID) } } catch {
             throw CarryError("整理标记已保存，Finder 文件夹同步失败。\(error.localizedDescription)")
         }

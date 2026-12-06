@@ -80,8 +80,9 @@ import Foundation
                         continue
                     }
                     let relative = String(path.dropFirst(state.root.count + 1))
-                    if relative.split(separator: "/").contains(where: { $0.hasPrefix(".") }) { continue }
-                    if let first = relative.split(separator: "/").first, first.hasPrefix("PhotoCarry 整理"),
+                    let components = relative.split(separator: "/")
+                    if components.contains(where: { $0.hasPrefix(".") || Disk.isPackage(String($0)) }) { continue }
+                    if let first = components.first, first.hasPrefix("PhotoCarry 整理"),
                         Catalog.isReviewDirectory(URL(fileURLWithPath: state.root).appendingPathComponent(String(first)), libraryID: state.libraryID) { continue }
                     parents.insert((relative as NSString).deletingLastPathComponent)
                     let isDirectory = flags[i] & UInt32(kFSEventStreamEventFlagItemIsDir) != 0

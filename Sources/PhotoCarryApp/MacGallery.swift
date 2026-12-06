@@ -97,7 +97,7 @@
             activate()
             return true
         }
-        var selected = false { didSet { needsDisplay = true } }
+        var selected = false { didSet { if selected != oldValue { needsDisplay = true } } }
         override func draw(_ dirtyRect: NSRect) {
             let outline = NSBezierPath(roundedRect: bounds, xRadius: 5, yRadius: 5)
             outline.addClip()
@@ -149,6 +149,7 @@
         }
         func configure(_ asset: Asset, in catalog: Catalog) {
             _ = view
+            guard shown != asset || library != catalog.info.libraryId else { return }
             let versionChanged =
                 library != catalog.info.libraryId || shown?.id != asset.id || shown?.modified != asset.modified
                 || shown?.size != asset.size
@@ -253,7 +254,7 @@
             }
             c.updating = true
             if c.rows != model.media {
-                let sameIDs = c.rows.map(\.id) == model.media.map(\.id)
+                let sameIDs = c.rows.elementsEqual(model.media) { $0.id == $1.id }
                 c.rows = model.media
                 if sameIDs {
                     for item in c.grid.visibleItems() {
