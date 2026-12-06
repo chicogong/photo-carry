@@ -20,7 +20,7 @@ open -n "/Volumes/T7/PhotoCarry.app" --args --read-only
 
 ## 在 iPhone 上使用
 
-手机端要求 iOS 17 或更新版本。在已登录 Apple 开发账户的 Xcode 中打开 `PhotoCarry.xcodeproj`，选择 PhotoCarry 和自己的 iPhone，在 Signing & Capabilities 中选择团队，然后运行。首次配对按 Xcode 提示在手机上确认信任和开发者模式。完成配对后可用同一 Wi-Fi 安装更新。已签名项目也可运行 `Scripts/install-iphone.sh 开发团队ID 手机UDID`。随版本提供的 `PhotoCarry-unsigned.ipa` 是供签名的设备构建。[Apple 真机运行说明](https://developer.apple.com/documentation/xcode/running-your-app-on-simulated-or-physical-devices)
+手机端要求 iOS 17 或更新版本。在已登录 Apple 开发账户的 Xcode 中打开 `PhotoCarry.xcodeproj`，选择 PhotoCarry 和自己的 iPhone，在 Signing & Capabilities 中选择团队，然后运行。首次配对按 Xcode 提示在手机上确认信任和开发者模式。完成配对后可用同一 Wi-Fi 安装更新。登录签名账户后也可运行 `Scripts/install-iphone.sh 开发团队ID`。脚本会识别已配对的 iPhone，签名、安装并启动应用。连接多部时可在命令末尾加手机 UDID。随版本提供的 `PhotoCarry-unsigned.ipa` 是供签名的设备构建。[Apple 真机运行说明](https://developer.apple.com/documentation/xcode/running-your-app-on-simulated-or-physical-devices)
 
 | 图库位置 | 打开方式 | 索引和整理记录 |
 | --- | --- | --- |
