@@ -1,0 +1,25 @@
+name: iPhone
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Compile iPhone release
+        run: Scripts/build-iphone.sh
+      - name: Exercise the iPhone gallery
+        run: Scripts/test-iphone.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: PhotoCarry-iPhone
+          path: |
+            dist/iphone/PhotoCarry-unsigned.ipa
+            dist/iphone/screens/
+          retention-days: 7
