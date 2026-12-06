@@ -4,11 +4,8 @@
     #if canImport(PhotoCore)
         import PhotoCore
     #endif
-    /// Select on mouse-down, including the first click into an inactive window. AppKit's
-    /// outline cell handles disclosure, while the remainder of the row selects the location.
     private final class LocationOutlineView: NSOutlineView {
         var revealDirectory: ((String) -> Void)?
-        var choose: ((FolderOutline.Node) -> Void)?
         override func menu(for event: NSEvent) -> NSMenu? {
             let row = row(at: convert(event.locationInWindow, from: nil))
             guard row >= 0, let node = item(atRow: row) as? FolderOutline.Node, let path = node.path else { return nil }
@@ -19,29 +16,7 @@
             return menu
         }
         @objc private func reveal(_ sender: NSMenuItem) { if let path = sender.representedObject as? String { revealDirectory?(path) } }
-        override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-        override func mouseDown(with event: NSEvent) {
-            let point = convert(event.locationInWindow, from: nil)
-            let row = row(at: point)
-            guard row >= 0, let item = item(atRow: row) else {
-                super.mouseDown(with: event)
-                return
-            }
-            if isExpandable(item), frameOfOutlineCell(atRow: row).contains(point) {
-                if isItemExpanded(item) { collapseItem(item) } else { expandItem(item) }
-                return
-            }
-            if (item as? FolderOutline.Node)?.path == "" {
-                if isItemExpanded(item) { collapseItem(item) } else { expandItem(item) }
-                return
-            }
-            guard delegate?.outlineView?(self, shouldSelectItem: item) != false else { return }
-            window?.makeFirstResponder(self)
-            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-            if let node = item as? FolderOutline.Node { choose?(node) }
-            if isExpandable(item), !isItemExpanded(item) { expandItem(item) }
-        }
     }
 
     private final class LocationCell: NSTableCellView {
@@ -71,14 +46,14 @@
             table.headerView = nil
             table.style = .sourceList
             table.backgroundColor = .clear
-            table.rowHeight = 28
-            table.intercellSpacing = .zero
-            table.indentationPerLevel = 13
+            table.rowSizeStyle = .medium
             table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
             table.usesAutomaticRowHeights = false
             table.allowsEmptySelection = true
             table.dataSource = context.coordinator
             table.delegate = context.coordinator
+            table.target = context.coordinator
+            table.action = #selector(Coordinator.clicked(_:))
             table.setAccessibilityLabel("图库位置")
             let scroll = NSScrollView()
             scroll.drawsBackground = false
@@ -87,7 +62,6 @@
             scroll.documentView = table
             if let outline = table as? LocationOutlineView {
                 outline.revealDirectory = { [weak model] path in model?.showFolder(path) }
-                outline.choose = { [weak coordinator = context.coordinator] node in coordinator?.activate(node) }
             }
             table.reloadData()
             table.expandItem(context.coordinator.group)
@@ -287,7 +261,16 @@
                 guard !updating, let node = table.item(atRow: table.selectedRow) as? Node else { return }
                 activate(node)
             }
-            func activate(_ node: Node) {
+            @objc func clicked(_ sender: NSOutlineView) {
+                guard sender.clickedRow >= 0, let node = sender.item(atRow: sender.clickedRow) as? Node else { return }
+                if node === group {
+                    if sender.isItemExpanded(node) { sender.collapseItem(node) } else { sender.expandItem(node) }
+                } else if sender.clickedRow == sender.selectedRow {
+                    activate(node)
+                }
+            }
+            private func activate(_ node: Node) {
+                if node !== group, node.expandable, !table.isItemExpanded(node) { table.expandItem(node) }
                 guard node !== group, !matches(node, model.selection) || model.viewed != nil else { return }
                 if let shelf = node.shelf {
                     model.change(shelf)
@@ -326,7 +309,7 @@
                 cell.imageView?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
                 cell.section = groupRow
                 cell.textField?.stringValue = node.title
-                cell.textField?.font = groupRow ? .systemFont(ofSize: 11, weight: .semibold) : .systemFont(ofSize: 13)
+                cell.textField?.font = groupRow ? .preferredFont(forTextStyle: .subheadline) : .preferredFont(forTextStyle: .body)
                 cell.updateColors()
                 cell.toolTip = node.path?.isEmpty == false ? node.path : node.title
                 cell.setAccessibilityLabel(node.title)

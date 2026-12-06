@@ -18,6 +18,7 @@ typealias ViewState<Value> = SwiftUI.State<Value>
         }
             #if os(macOS)
                 .defaultSize(width: 1120, height: 740)
+                .windowToolbarStyle(.unified)
                 .commands {
                     CommandGroup(after: .newItem) {
                         Button("打开图库…") { model.openPicker = true }.keyboardShortcut("o")

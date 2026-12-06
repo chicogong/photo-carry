@@ -135,3 +135,33 @@ import Testing
     try next.undo()
     #expect(try Data(contentsOf: pending.appendingPathComponent(photos[0].name)) == Fixture.jpeg)
 }
+
+@Test func timelineAndUndoPositionStayExactAcrossScopes() throws {
+    let fixture = try Fixture()
+    defer { fixture.remove() }
+    let catalog = try Catalog(root: fixture.url)
+    #expect(try catalog.months(Selection()).isEmpty)
+    try catalog.db.script("""
+        WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<32)
+        INSERT INTO assets(id,path,folder,name,stem,kind,size,mtime,inode,seen,taken)
+        SELECT printf('%d',x),printf('A/%d.jpg',x),'A',printf('%d.jpg',x),'img','photo',20,1,x,'fixture',
+               CASE WHEN x=0 THEN 1e25 ELSE 1600000000+2592000*(x%4) END FROM n;
+        UPDATE assets SET missing=1 WHERE id='32';
+        INSERT INTO flags VALUES('3',1,'pending');
+        """)
+    let months = try catalog.statistics.run("SELECT DISTINCT month FROM assets WHERE missing=0 ORDER BY month DESC").map { $0[0].string }
+    #expect(try catalog.months(Selection()) == months)
+    var scope = Selection()
+    for shelf in [Shelf.all, .favorites, .missing, .pending] {
+        scope.shelf = shelf
+        for order in Order.allCases {
+            scope.order = order
+            let page = try catalog.page(scope)
+            for (index, item) in page.enumerated() {
+                #expect(try catalog.position(id: item.id, in: scope, nearPageAt: index / 4 * 4, pageSize: 4) == index)
+                #expect(try catalog.position(id: item.id, in: scope, nearPageAt: 500, pageSize: 4) == index)
+            }
+        }
+    }
+    #expect(try catalog.position(id: "10", in: scope, nearPageAt: 0) == nil)
+}

@@ -3,6 +3,11 @@ import SwiftUI
 #if canImport(PhotoCore)
     import PhotoCore
 #endif
+enum GalleryLayout {
+    static let inset: CGFloat = 16
+    static let gap: CGFloat = 3
+}
+
 struct GalleryView: View {
     @ObservedObject var model: LibraryModel
     @ViewState private var showTimeline = false
@@ -14,46 +19,6 @@ struct GalleryView: View {
     #endif
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 10) {
-                Text(!model.countReady || (model.checkingLinks && model.total == 0) ? "正在读取…"
-                    : model.checkingLinks ? "已读取 \(model.total.formatted()) 项…" : "\(model.total.formatted()) 个项目").foregroundStyle(.secondary).monospacedDigit()
-                if model.selection.shelf == .pending, model.countReady {
-                    Text(ByteCountFormatter.string(fromByteCount: model.pendingBytes, countStyle: .file)).foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 4)
-                #if os(macOS)
-                    Button {
-                        if reviewShelf { model.showReviewFolder(model.selection.shelf) }
-                        else { model.showFolder(model.selection.folder) }
-                    } label: {
-                        Label("在 Finder 中打开", systemImage: "folder")
-                    }.help(reviewShelf ? "查看硬盘上的「" + model.selection.shelf.title + "」快捷方式" : "在 Finder 中打开当前位置")
-                #else
-                    timeline.labelStyle(.iconOnly)
-                    options
-                #endif
-            }.font(.subheadline).padding(.horizontal, 12)
-            #if os(macOS)
-            .padding(.vertical, 8)
-            #endif
-            if reviewShelf {
-                VStack(alignment: .leading, spacing: 7) {
-                    if model.selection.shelf == .pending {
-                        Text("待删除是可撤销的标记，原件保留在原目录。")
-                        HStack {
-                            Button("恢复全部标记") { restorePrompt = true }.disabled(model.total == 0 || !model.canEdit)
-                            Button("导出待处理清单") {
-                                model.writeAction("已保存 ", afterScan: true) { try $0.exportManifest(pendingOnly: true) }
-                            }.disabled(!model.canEdit)
-                        }
-                    } else {
-                        #if os(macOS)
-                            Text("在 Finder 中打开，可查看硬盘上的收藏快捷方式。")
-                        #endif
-                    }
-                }.font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12).padding(.bottom, 8)
-            }
             #if os(macOS)
                 GeometryReader { geometry in
                     ZStack {
@@ -70,8 +35,8 @@ struct GalleryView: View {
                     GeometryReader { geometry in
                         ScrollView {
                             LazyVGrid(
-                                columns: [GridItem(.adaptive(minimum: min(CGFloat(model.density), max(76, (geometry.size.width - 29) / 2))), spacing: 5)],
-                                spacing: 5
+                                columns: [GridItem(.adaptive(minimum: min(CGFloat(model.density), max(76, (geometry.size.width - 2 * GalleryLayout.inset - GalleryLayout.gap) / 2))), spacing: GalleryLayout.gap)],
+                                spacing: GalleryLayout.gap
                             ) {
                                 ForEach(model.media) { item in
                                     if let cat = model.catalog {
@@ -84,8 +49,9 @@ struct GalleryView: View {
                                         }.buttonStyle(.plain).id(item.id).accessibilityLabel(item.name)
                                     }
                                 }
-                            }.scrollTargetLayout().padding(.horizontal, 12)
-                        }.scrollPosition(id: $firstVisibleID, anchor: .top)
+                            }.scrollTargetLayout()
+                        }.contentMargins(.horizontal, GalleryLayout.inset, for: .scrollContent)
+                        .scrollPosition(id: $firstVisibleID, anchor: .top)
                         .onChange(of: firstVisibleID) { _, id in
                             guard model.viewed == nil, let id, model.topVisibleID != id else { return }
                             model.topVisibleID = id
@@ -103,7 +69,7 @@ struct GalleryView: View {
                     }
                 }
             #endif
-            Divider()
+            if model.scanning || model.paused || !model.notice.isEmpty || model.total > model.pageSize || model.catalog?.readOnly == true || model.lastExport != nil {
             HStack(spacing: 7) {
                 if model.scanning {
                     ProgressView().controlSize(.mini)
@@ -136,20 +102,31 @@ struct GalleryView: View {
                         Image(systemName: "chevron.right").phoneTapTarget()
                     }.disabled(model.offset + model.pageSize >= model.total)
                 }
-            }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 15).padding(.vertical, 8)
+            }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, GalleryLayout.inset).padding(.vertical, 6)
+            }
         }.background(.background)
         .searchable(text: $model.findText, prompt: "搜索文件名或路径")
         .onChange(of: model.findText) { _, text in model.search(text) }
+        .navigationTitle(model.title)
+        .navigationSubtitle(countLabel)
         #if os(iOS)
-        .navigationTitle(model.title).navigationBarTitleDisplayMode(.inline)
-        #else
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
         .toolbar {
             if model.viewed == nil {
-                ToolbarItem { timeline }
-                ToolbarItem { options }
+                ToolbarItemGroup(placement: .primaryAction) {
+                    #if os(macOS)
+                    Button {
+                        if reviewShelf { model.showReviewFolder(model.selection.shelf) }
+                        else { model.showFolder(model.selection.folder) }
+                    } label: { Label("在 Finder 中打开", systemImage: "folder") }
+                    .help("在 Finder 中打开当前位置")
+                    #endif
+                    timeline
+                    options
+                }
             }
         }
-        #endif
         .confirmationDialog("恢复所有待删除标记？", isPresented: $restorePrompt) {
             Button("恢复全部") {
                 model.writeAction("已恢复全部标记") { cat in
@@ -158,6 +135,14 @@ struct GalleryView: View {
                 }
             }
         }
+    }
+    private var countLabel: String {
+        guard model.countReady, !model.checkingLinks || model.total > 0 else { return "正在读取…" }
+        var text = "\(model.total.formatted()) 个项目"
+        if model.selection.shelf == .pending {
+            text += " · " + ByteCountFormatter.string(fromByteCount: model.pendingBytes, countStyle: .file)
+        }
+        return model.checkingLinks ? text + " · 正在读取" : text
     }
     private var reviewShelf: Bool { [.favorites, .pending].contains(model.selection.shelf) }
 
@@ -177,7 +162,7 @@ struct GalleryView: View {
             showTimeline.toggle()
         } label: {
             Label(model.selection.month.isEmpty ? "时间线" : model.selection.month, systemImage: "calendar").phoneTapTarget()
-        }.buttonStyle(.borderless).fixedSize().popover(isPresented: $showTimeline) {
+        }.help("按月份筛选").popover(isPresented: $showTimeline) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
                     Button("所有月份") { chooseMonth("") }
@@ -224,6 +209,13 @@ struct GalleryView: View {
     }
 
     @ViewBuilder private var optionItems: some View {
+        if model.selection.shelf == .pending {
+            Button("恢复全部标记") { restorePrompt = true }.disabled(model.total == 0 || !model.canEdit)
+            Button("导出待处理清单") {
+                model.writeAction("已保存 ", afterScan: true) { try $0.exportManifest(pendingOnly: true) }
+            }.disabled(!model.canEdit)
+            Divider()
+        }
         Picker(
             "排序",
             selection: Binding(
@@ -269,7 +261,6 @@ struct GalleryView: View {
         #endif
     }
 }
-#if !os(macOS)
     struct ThumbnailCell: View {
         let item: Asset
         let cat: Catalog
@@ -277,7 +268,7 @@ struct GalleryView: View {
         let returnedFromPreview: Bool
         @ViewState private var img: CGImage?
         var body: some View {
-            Rectangle().fill(.quaternary.opacity(0.65)).aspectRatio(1, contentMode: .fit).overlay {
+            Rectangle().fill(.quaternary).aspectRatio(1, contentMode: .fit).overlay {
                 GeometryReader { geo in
                     ZStack {
                         if let img = img ?? Thumbnails.shared.cached(item, in: cat) {
@@ -301,14 +292,17 @@ struct GalleryView: View {
                         Image(systemName: item.review == "pending" ? "tray.fill" : "checkmark.circle.fill")
                     }
                 }.font(.caption2.bold()).foregroundStyle(.white).shadow(radius: 2).padding(6)
-            }.clipShape(RoundedRectangle(cornerRadius: 5)).overlay {
-                if selected { RoundedRectangle(cornerRadius: 5).strokeBorder(.tint, lineWidth: 3) }
+            }.clipped().overlay {
+                if selected { Rectangle().strokeBorder(.tint, lineWidth: 3) }
             }.task(id: "\(item.id)-\(item.modified)-\(returnedFromPreview)") {
-                img = nil
+                img = Thumbnails.shared.cached(item, in: cat)
+                guard img == nil else { return }
+                if item.isVideo || item.size > 24 * 1024 * 1024 {
+                    try? await Task.sleep(for: .milliseconds(100))
+                    guard !Task.isCancelled else { return }
+                }
                 let image = await Thumbnails.shared.image(item, in: cat)
                 if !Task.isCancelled { img = image }
             }
         }
     }
-
-#endif

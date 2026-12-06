@@ -259,6 +259,20 @@ extension Catalog {
     public func months(_ selection: Selection) throws -> [String] {
         var s = selection
         s.month = ""
+        if s.shelf == .all, s.folder?.isEmpty != false, s.search.isEmpty {
+            // Seek once per distinct month using the partial index, including undated rows.
+            let visible = "FROM assets INDEXED BY asset_month WHERE owner IS NULL AND kind!='sidecar' AND missing=0"
+            return try statistics.run("""
+                WITH RECURSIVE months(value) AS (
+                    SELECT max(month) \(visible)
+                    UNION ALL
+                    SELECT (SELECT max(month) \(visible) AND month < months.value)
+                    FROM months WHERE value IS NOT NULL
+                )
+                SELECT value FROM months WHERE value IS NOT NULL
+                UNION ALL SELECT '' WHERE EXISTS (SELECT 1 \(visible) AND month IS NULL)
+                """).map { $0[0].string }
+        }
         let links = try hasFolderLinks(s.folder)
         let connection = links && readOnly ? linkDB : statistics
         let (origin, args) = predicate(s, monthIndex: true, links: links)
@@ -362,7 +376,11 @@ extension Catalog {
 }
 
 extension Catalog {
-    public func position(id: String, in selection: Selection) throws -> Int? {
+    public func position(id: String, in selection: Selection, nearPageAt offset: Int? = nil, pageSize: Int = 120) throws -> Int? {
+        if let offset, offset >= 0,
+            let index = try page(selection, offset: offset, limit: pageSize).firstIndex(where: { $0.id == id }) {
+            return offset + index
+        }
         guard let a = try asset(id: id) else { return nil }
         let links = try hasFolderLinks(selection.folder)
         let connection = links && readOnly ? linkDB : reader

@@ -38,30 +38,6 @@ struct Viewer: View {
     @FocusState private var focused: Bool
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                viewerButton("返回图库", "chevron.backward") { model.viewed = nil }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(item.name).font(.headline).foregroundStyle(.primary).lineLimit(1).truncationMode(.middle)
-                    if item.isVideo {
-                        Text(([fileSize] + (renderedID == item.id ? videoDetails : [])).joined(separator: " · "))
-                            .monospacedDigit().lineLimit(1).accessibilityIdentifier("video-summary")
-                    } else {
-                        Text(item.folder.isEmpty ? catalog.info.libraryName : item.folder)
-                            .lineLimit(1).truncationMode(.middle)
-                    }
-                }.font(.caption).foregroundStyle(.secondary)
-                Spacer(minLength: 4)
-                #if os(iOS)
-                    Toggle("整理", isOn: $model.reviewMode).toggleStyle(.button).disabled(!model.canEdit)
-                #else
-                    viewerButton("在 Finder 中显示原件", "folder") {
-                        if let source { NSWorkspace.shared.activateFileViewerSelecting([source]) }
-                    }.disabled(renderedID != item.id || source == nil)
-                    viewerButton("全屏", "arrow.up.left.and.arrow.down.right") { NSApp.keyWindow?.toggleFullScreen(nil) }
-                #endif
-                viewerButton("详细信息", model.showInfo ? "info.circle.fill" : "info.circle") { model.showInfo.toggle() }
-            }.padding(.horizontal, 12).padding(.vertical, 6)
-            Divider()
             Rectangle().fill(.black).overlay {
                 if renderedID == item.id, let problem {
                     VStack(spacing: 10) {
@@ -144,6 +120,11 @@ struct Viewer: View {
                     }
                 }.font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(14)
             }
+            if item.isVideo {
+                Text(([fileSize] + (renderedID == item.id ? videoDetails : [])).joined(separator: " · "))
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
+                    .accessibilityIdentifier("video-summary").padding(.top, 6)
+            }
             ViewThatFits(in: .horizontal) {
                 HStack {
                     navigation
@@ -160,10 +141,31 @@ struct Viewer: View {
                     }
                     actions
                 }
-            }.padding(.horizontal, 12).padding(.vertical, 9)
+            }.labelStyle(.iconOnly).padding(.horizontal, GalleryLayout.inset).padding(.vertical, 6)
         }
         .background(.bar).foregroundStyle(.primary).quickLookPreview($quickLook)
-        .buttonStyle(.borderless)
+        .navigationTitle(item.name)
+        .navigationSubtitle(item.folder.isEmpty ? catalog.info.libraryName : item.folder)
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                viewerButton("返回图库", "chevron.backward") { model.viewed = nil }
+            }
+            ToolbarItemGroup(placement: .primaryAction) {
+                #if os(iOS)
+                Toggle(isOn: $model.reviewMode) { Label("整理", systemImage: "checklist") }
+                    .toggleStyle(.button).disabled(!model.canEdit)
+                #else
+                viewerButton("在 Finder 中显示原件", "folder") {
+                    if let source { NSWorkspace.shared.activateFileViewerSelecting([source]) }
+                }.disabled(renderedID != item.id || source == nil)
+                viewerButton("全屏", "arrow.up.left.and.arrow.down.right") { NSApp.keyWindow?.toggleFullScreen(nil) }
+                #endif
+                viewerButton("详细信息", model.showInfo ? "info.circle.fill" : "info.circle") { model.showInfo.toggle() }
+            }
+        }
         .focusable().focused($focused)
         #if os(macOS)
             .focusEffectDisabled()
@@ -300,14 +302,7 @@ struct Viewer: View {
     }
 
     private func viewerButton(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
-        #if os(macOS)
-            let side: CGFloat = 28
-        #else
-            let side: CGFloat = 44
-        #endif
-        return Button(action: action) {
-            Image(systemName: symbol).frame(width: side, height: side).contentShape(Rectangle())
-        }.accessibilityLabel(title).help(title)
+        Button(title, systemImage: symbol, action: action).help(title)
     }
 
     var drag: some Gesture {
@@ -354,7 +349,7 @@ struct Viewer: View {
         }
     }
     var actions: some View {
-        HStack(spacing: 18) {
+        HStack(spacing: 8) {
             Button {
                 model.mark(.favorite)
             } label: {

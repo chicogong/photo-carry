@@ -69,7 +69,7 @@
             pressed = nil
             guard let url = sourceForItem?(index), let rect = collectionViewLayout?.layoutAttributesForItem(at: index)?.frame else { return }
             let item = NSDraggingItem(pasteboardWriter: url as NSURL)
-            let bitmap = (self.item(at: index)?.view as? TileCanvas)?.bitmap
+            let bitmap = (self.item(at: index) as? PhotoTile)?.cachedImage
             let icon = bitmap.map { NSImage(cgImage: $0, size: rect.size) } ?? NSWorkspace.shared.icon(forFile: url.path)
             item.setDraggingFrame(rect, contents: icon)
             beginDraggingSession(with: [item], event: event, source: self)
@@ -89,114 +89,56 @@
     }
 
     private final class TileCanvas: NSView {
-        var bitmap: CGImage? { didSet { needsDisplay = true } }
-        var placeholder = "photo" { didSet { if placeholder != oldValue { needsDisplay = true } } }
+        let content = NSHostingView(rootView: AnyView(EmptyView()))
         var activate: (() -> Void)?
+
         override func accessibilityPerformPress() -> Bool {
             guard let activate else { return false }
             activate()
             return true
         }
-        var selected = false { didSet { if selected != oldValue { needsDisplay = true } } }
-        override func draw(_ dirtyRect: NSRect) {
-            let outline = NSBezierPath(roundedRect: bounds, xRadius: 5, yRadius: 5)
-            outline.addClip()
-            NSColor.quaternaryLabelColor.setFill()
-            outline.fill()
-            if let bitmap, let context = NSGraphicsContext.current?.cgContext {
-                let scale = max(bounds.width / CGFloat(bitmap.width), bounds.height / CGFloat(bitmap.height))
-                let w = CGFloat(bitmap.width) * scale
-                let h = CGFloat(bitmap.height) * scale
-                context.interpolationQuality = .medium
-                context.draw(bitmap, in: CGRect(x: bounds.midX - w / 2, y: bounds.midY - h / 2, width: w, height: h))
-            }
-            if bitmap == nil, let glyph = NSImage(systemSymbolName: placeholder, accessibilityDescription: nil) {
-                let side = min(32, bounds.width / 4)
-                glyph.draw(in: CGRect(x: bounds.midX - side / 2, y: bounds.midY - side / 2, width: side, height: side),
-                    from: .zero, operation: .sourceOver, fraction: 0.45)
-            }
-            if selected {
-                NSColor.controlAccentColor.setStroke()
-                let inset = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.5, dy: 1.5), xRadius: 4, yRadius: 4)
-                inset.lineWidth = 3
-                inset.stroke()
-            }
-        }
     }
+
     private final class PhotoTile: NSCollectionViewItem {
         static let reuseID = NSUserInterfaceItemIdentifier("photo")
-        private var decode: Task<Void, Never>?
         private let canvas = TileCanvas()
-        private let badges = NSStackView()
-        private var shown: Asset?
-        private var library: UUID?
-        override var isSelected: Bool { didSet { canvas.selected = isSelected } }
+        private var asset: Asset?
+        private var catalog: Catalog?
+        var cachedImage: CGImage? {
+            guard let asset, let catalog else { return nil }
+            return Thumbnails.shared.cached(asset, in: catalog)
+        }
+        override var isSelected: Bool {
+            didSet { if oldValue != isSelected { display() } }
+        }
         override func loadView() {
             view = canvas
-            badges.spacing = 3
-            badges.edgeInsets = NSEdgeInsets(top: 3, left: 5, bottom: 3, right: 5)
-            badges.wantsLayer = true
-            badges.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.53).cgColor
-            badges.layer?.cornerRadius = 4
-            badges.translatesAutoresizingMaskIntoConstraints = false
-            view.addSubview(badges)
-            NSLayoutConstraint.activate([
-                badges.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 6),
-                badges.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -6),
-            ])
-            view.setAccessibilityElement(true)
-            view.setAccessibilityRole(.button)
+            canvas.content.frame = canvas.bounds
+            canvas.content.autoresizingMask = [.width, .height]
+            canvas.addSubview(canvas.content)
+            canvas.setAccessibilityElement(true)
+            canvas.setAccessibilityRole(.button)
+            canvas.setAccessibilityChildren([])
         }
         func configure(_ asset: Asset, in catalog: Catalog) {
-            _ = view
-            guard shown != asset || library != catalog.info.libraryId else { return }
-            let versionChanged =
-                library != catalog.info.libraryId || shown?.id != asset.id || shown?.modified != asset.modified
-                || shown?.size != asset.size
-            shown = asset
-            library = catalog.info.libraryId
-            canvas.placeholder = asset.missing ? "externaldrive.badge.exclamationmark" : (asset.isVideo ? "film" : "photo")
+            guard self.asset != asset || self.catalog !== catalog else { return }
+            self.asset = asset
+            self.catalog = catalog
             view.toolTip = asset.name
             view.setAccessibilityLabel(asset.name)
-            for icon in badges.arrangedSubviews {
-                badges.removeArrangedSubview(icon)
-                icon.removeFromSuperview()
-            }
-            var symbols = [String]()
-            if asset.isVideo { symbols.append("play.fill") }
-            if asset.favorite { symbols.append("heart.fill") }
-            if !asset.review.isEmpty { symbols.append(asset.review == "pending" ? "tray.fill" : "checkmark") }
-            if asset.missing { symbols.append("externaldrive.badge.exclamationmark") }
-            for symbol in symbols {
-                let icon = NSImageView(
-                    image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage())
-                icon.contentTintColor = .white
-                icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
-                badges.addArrangedSubview(icon)
-            }
-            badges.isHidden = symbols.isEmpty
-            if versionChanged {
-                decode?.cancel()
-                let hit = Thumbnails.shared.cached(asset, in: catalog)
-                canvas.bitmap = hit
-                if hit == nil {
-                    decode = Task { [weak self] in
-                        if asset.isVideo || asset.size > 24 * 1024 * 1024 {
-                            try? await Task.sleep(for: .milliseconds(100))
-                            guard !Task.isCancelled else { return }
-                        }
-                        let image = await Thumbnails.shared.image(asset, in: catalog)
-                        if !Task.isCancelled { self?.canvas.bitmap = image }
-                    }
-                }
-            }
-            canvas.selected = isSelected
+            display()
+        }
+        private func display() {
+            guard let asset, let catalog else { return }
+            canvas.content.rootView = AnyView(
+                ThumbnailCell(item: asset, cat: catalog, selected: isSelected, returnedFromPreview: false)
+                    .id(asset.id).accessibilityHidden(true))
         }
         override func prepareForReuse() {
             super.prepareForReuse()
-            decode?.cancel()
-            shown = nil
-            canvas.bitmap = nil
+            asset = nil
+            catalog = nil
+            canvas.content.rootView = AnyView(EmptyView())
         }
     }
 
@@ -290,20 +232,19 @@
             fileprivate let grid = PhotoGridView()
             var density: CGFloat = 150
             lazy var layout = NSCollectionViewCompositionalLayout { [weak self] _, environment in
-                let usable = max(1, environment.container.effectiveContentSize.width - 24)
-                let columns = max(1, Int((usable + 5) / ((self?.density ?? 150) + 5)))
-                let side = max(1, (usable - CGFloat(columns - 1) * 5) / CGFloat(columns))
+                let usable = max(1, environment.container.effectiveContentSize.width - 2 * GalleryLayout.inset)
+                let columns = max(1, Int((usable + GalleryLayout.gap) / ((self?.density ?? 150) + GalleryLayout.gap)))
+                let side = max(1, (usable - CGFloat(columns - 1) * GalleryLayout.gap) / CGFloat(columns))
                 let tile = NSCollectionLayoutItem(
                     layoutSize: NSCollectionLayoutSize(
                         widthDimension: .fractionalWidth(1), heightDimension: .fractionalHeight(1)))
                 let group = NSCollectionLayoutGroup.horizontal(
                     layoutSize: NSCollectionLayoutSize(
-                        widthDimension: .fractionalWidth(1), heightDimension: .absolute(side)), subitem: tile,
-                    count: columns)
-                group.interItemSpacing = .fixed(5)
+                        widthDimension: .fractionalWidth(1), heightDimension: .absolute(side)), subitem: tile, count: columns)
+                group.interItemSpacing = .fixed(GalleryLayout.gap)
                 let section = NSCollectionLayoutSection(group: group)
-                section.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 12, bottom: 12, trailing: 12)
-                section.interGroupSpacing = 5
+                section.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: GalleryLayout.inset, bottom: GalleryLayout.inset, trailing: GalleryLayout.inset)
+                section.interGroupSpacing = GalleryLayout.gap
                 return section
             }
             var rows = [Asset]()

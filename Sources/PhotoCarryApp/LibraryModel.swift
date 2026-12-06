@@ -687,12 +687,13 @@ struct RecentLibrary: Codable, Identifiable {
                 else { return }
                 let s = selection
                 let limit = pageSize
-                if let pos = try await offMain({ try cat.position(id: a.id, in: s) }) {
+                let hint = offset
+                if let pos = try await offMain({ try cat.position(id: a.id, in: s, nearPageAt: hint, pageSize: limit) }) {
                     offset = pos / limit * limit
                 } else {
                     selection = Selection()
                     findText = ""
-                    if let pos = try await offMain({ try cat.position(id: a.id, in: Selection()) }) {
+                    if let pos = try await offMain({ try cat.position(id: a.id, in: Selection(), nearPageAt: hint, pageSize: limit) }) {
                         offset = pos / limit * limit
                     }
                 }

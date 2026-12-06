@@ -29,18 +29,22 @@ struct ShellView: View {
                             if let item = model.viewed, let cat = model.catalog {
                                 Viewer(model: model, item: item, catalog: cat)
                             }
-                        }.clipped().navigationTitle(model.title)
+                        }.clipped()
                     }
                 #else
                     TabView(selection: $model.mobileTab) {
-                        NavigationStack { GalleryView(model: model) }.tag(0).tabItem {
-                            Label("图库", systemImage: "photo.on.rectangle")
+                        Tab("图库", systemImage: "photo.on.rectangle", value: 0) {
+                            NavigationStack { GalleryView(model: model) }
                         }
-                        NavigationStack { if let cat = model.catalog { PhoneFolders(model: model, cat: cat, parent: "").id(cat.info.libraryId) } }.tag(1).tabItem {
-                            Label("文件夹", systemImage: "folder")
+                        Tab("文件夹", systemImage: "folder", value: 1) {
+                            NavigationStack {
+                                if let cat = model.catalog {
+                                    PhoneFolders(model: model, cat: cat, parent: "").id(cat.info.libraryId)
+                                }
+                            }
                         }
-                        NavigationStack { ReviewPanel(model: model) }.tag(2).tabItem {
-                            Label("整理", systemImage: "checklist")
+                        Tab("整理", systemImage: "checklist", value: 2) {
+                            NavigationStack { ReviewPanel(model: model) }
                         }
                     }
                 #endif
@@ -66,7 +70,7 @@ struct ShellView: View {
             .onChange(of: phase) { _, value in if value == .active { model.checkConnection() } }
             #else
                 .fullScreenCover(isPresented: Binding(get: { model.viewed != nil }, set: { if !$0 { model.viewed = nil } })) {
-                    PhoneViewer(model: model)
+                    NavigationStack { PhoneViewer(model: model) }
                 }
                 .onChange(of: phase) { _, p in
                     if p == .active { model.checkConnection(resume: true) }
@@ -92,29 +96,13 @@ struct ShellView: View {
             }
     }
 }
-private struct BrandIcon: View {
-    #if os(macOS)
-        private static let artwork = NSImage(named: "Brand")
-    #else
-        private static let artwork = UIImage(named: "Brand")
-    #endif
-    var body: some View {
-        if let artwork = Self.artwork {
-            #if os(macOS)
-                Image(nsImage: artwork).resizable().scaledToFit()
-            #else
-                Image(uiImage: artwork).resizable().scaledToFit()
-            #endif
-        }
-    }
-}
 struct WelcomeView: View {
     @ObservedObject var model: LibraryModel
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 HStack(spacing: 14) {
-                    BrandIcon().frame(width: 60, height: 60).accessibilityHidden(true)
+                    Image("Brand", bundle: .main).resizable().scaledToFit().frame(width: 60, height: 60).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 3) {
                         Text("PhotoCarry").font(.largeTitle.bold())
                         Text("随身硬盘相册").font(.headline).foregroundStyle(.secondary)
@@ -169,37 +157,42 @@ struct WelcomeView: View {
     }
 }
 
+private struct LibraryMenu: View {
+    @ObservedObject var model: LibraryModel
+    var body: some View {
+        Menu {
+            #if os(macOS)
+            Button("打开其他图库…") { model.chooseFolder() }
+            #else
+            Button("打开硬盘或本机文件夹") { model.chooseFolder() }
+            Button("打开 iCloud 云盘文件夹") { model.chooseFolder(.iCloudDrive) }
+            #endif
+            ForEach(model.recents.filter { $0.id != model.catalog?.info.libraryId }) { recent in
+                Button(recent.name) { model.reopen(recent) }
+            }
+            Divider()
+            Button("关闭图库") { model.close() }
+        } label: {
+            Label(model.catalog?.info.libraryName ?? "切换图库", systemImage: model.catalog?.source.isCloud == true ? "icloud" : "externaldrive")
+        }.accessibilityLabel("切换图库").help("切换图库").disabled(model.migrating)
+    }
+}
+
 #if os(macOS)
 struct SidePanel: View {
     @ObservedObject var model: LibraryModel
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 9) {
-                Image(systemName: "externaldrive.fill").font(.title3).foregroundStyle(.tint)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(model.catalog?.info.libraryName ?? "").font(.headline).lineLimit(2)
-                    Text(model.catalog?.readOnly == true ? "只读图库" : "便携图库").font(.caption).foregroundStyle(.secondary)
+        if let cat = model.catalog {
+            FolderOutline(model: model, catalog: cat, revision: model.revision, selection: model.selection)
+                .id(cat.info.libraryId)
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    HStack {
+                        LibraryMenu(model: model).menuStyle(.borderlessButton).fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        if cat.readOnly { Image(systemName: "lock").accessibilityLabel("只读图库") }
+                    }.padding(.horizontal, GalleryLayout.inset).padding(.vertical, 10)
                 }
-            }.padding(.horizontal, 16).padding(.vertical, 14)
-            Divider()
-                if let cat = model.catalog {
-                    FolderOutline(model: model, catalog: cat, revision: model.revision, selection: model.selection).id(
-                        cat.info.libraryId
-                    ).frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-
-            Divider()
-
-            Menu {
-                Button("打开其他图库…") { model.openPicker = true }
-                ForEach(model.recents.filter { $0.id != model.catalog?.info.libraryId }) { r in
-                    Button(r.name) { model.reopen(r) }
-                }
-                Divider()
-                Button("关闭图库") { model.close() }
-            } label: {
-                Label("切换图库", systemImage: "externaldrive").frame(maxWidth: .infinity)
-            }.disabled(model.migrating).padding(12)
+                .navigationTitle("图库")
         }
     }
 }
@@ -246,12 +239,7 @@ private struct PhoneFolders: View {
         .navigationTitle(parent.isEmpty ? "文件夹" : (parent as NSString).lastPathComponent)
         .toolbar {
             if parent.isEmpty {
-                Menu {
-                    Button("打开硬盘或本机文件夹") { model.chooseFolder() }
-                    Button("打开 iCloud 云盘文件夹") { model.chooseFolder(.iCloudDrive) }
-                    ForEach(model.recents.filter { $0.id != cat.info.libraryId }) { r in Button(r.name) { model.reopen(r) } }
-                    Button("关闭图库") { model.close() }
-                } label: { Label("切换图库", systemImage: "folder.badge.gearshape") }.disabled(model.migrating)
+                LibraryMenu(model: model)
             }
         }
         .task(id: "\(model.revision)-\(limit)") {
