@@ -48,6 +48,7 @@ struct RecentLibrary: Codable, Identifiable {
     @Published var report: TransferReport?
     @Published var error: String?
     @Published var notice = ""
+    @Published var lastExport: URL?
     @Published var scanning = false
     @Published var loadingPage = false
     @Published var countReady = false
@@ -300,6 +301,7 @@ struct RecentLibrary: Codable, Identifiable {
         fetching = false
         refreshAfterFetch = false
         countReady = false
+        lastExport = nil
         mobileTab = 0
         resumeAfterCancellation = false
     }
@@ -730,7 +732,7 @@ struct RecentLibrary: Codable, Identifiable {
             enqueue()
         }
     }
-    func writeAction(afterScan: Bool = false, _ body: @escaping (Catalog) throws -> String) {
+    func writeAction(_ message: String, afterScan: Bool = false, _ body: @escaping (Catalog) throws -> URL?) {
         guard let cat = catalog, canEdit else { return }
         let prior = reviewTask
         let index = afterScan ? scanTask : nil
@@ -741,7 +743,8 @@ struct RecentLibrary: Codable, Identifiable {
             do {
                 let result = try await offMain { try body(cat) }
                 if catalog === cat {
-                    notice = result
+                    lastExport = result
+                    notice = message + (result?.lastPathComponent ?? "")
                     reload()
                 }
             } catch { if catalog === cat { self.error = error.localizedDescription } }

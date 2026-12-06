@@ -36,6 +36,9 @@ final class PhoneGalleryTests: XCTestCase {
         XCTAssertTrue(recent.waitForExistence(timeout: 8))
         recent.tap()
         XCTAssertTrue(app.buttons["暮色灯塔.jpg"].waitForExistence(timeout: 12))
+        app.buttons["图库选项"].tap()
+        app.buttons["备份索引与整理记录"].tap()
+        XCTAssertTrue(app.buttons["share-export"].waitForExistence(timeout: 10))
     }
 
     func testSystemFolderPicker() throws {

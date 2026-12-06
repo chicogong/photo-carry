@@ -37,9 +37,7 @@ struct GalleryView: View {
                         HStack {
                             Button("恢复全部标记") { restorePrompt = true }.disabled(model.total == 0 || !model.canEdit)
                             Button("导出待处理清单") {
-                                model.writeAction(afterScan: true) { cat in
-                                    "已保存 " + (try cat.exportManifest(pendingOnly: true)).lastPathComponent
-                                }
+                                model.writeAction("已保存 ", afterScan: true) { try $0.exportManifest(pendingOnly: true) }
                             }.disabled(!model.canEdit)
                         }
                     } else {
@@ -111,6 +109,12 @@ struct GalleryView: View {
                     Text(model.notice.isEmpty ? (model.paused ? "扫描已暂停" : "图库已打开") : model.notice).lineLimit(1)
                     if model.paused { Button("继续") { model.startScan() }.buttonStyle(.borderless) }
                 }
+                #if os(iOS)
+                if let url = model.lastExport {
+                    ShareLink(item: url) { Image(systemName: "square.and.arrow.up").phoneTapTarget() }
+                        .accessibilityLabel("分享或存储导出文件").accessibilityIdentifier("share-export")
+                }
+                #endif
                 Spacer()
                 if model.total > model.pageSize {
                     Button {
@@ -141,9 +145,9 @@ struct GalleryView: View {
         }
         .confirmationDialog("恢复所有待删除标记？", isPresented: $restorePrompt) {
             Button("恢复全部") {
-                model.writeAction { cat in
+                model.writeAction("已恢复全部标记") { cat in
                     try cat.restorePending()
-                    return "已恢复全部标记"
+                    return nil
                 }
             }
         }
@@ -225,9 +229,9 @@ struct GalleryView: View {
                 }.disabled(!model.canEdit)
             }
             Button("导出关系清单") {
-                model.writeAction(afterScan: true) { cat in "已保存 " + (try cat.exportManifest()).lastPathComponent }
+                model.writeAction("已保存 ", afterScan: true) { try $0.exportManifest() }
             }.disabled(!model.canEdit)
-            Button("备份索引与整理记录") { model.writeAction { cat in "已备份至 backups/" + (try cat.backup()).lastPathComponent } }
+            Button("备份索引与整理记录") { model.writeAction("已备份至 backups/") { try $0.backup() } }
                 .disabled(!model.canEdit)
             #if os(macOS)
                 Button("在 Finder 中打开图库根目录") { model.showFolder(nil) }

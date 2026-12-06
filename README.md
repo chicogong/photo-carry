@@ -25,11 +25,15 @@ open -n "/Volumes/T7/PhotoCarry.app" --args --read-only
 | 图库位置 | 打开方式 | 索引和整理记录 |
 | --- | --- | --- |
 | T7 等移动硬盘 | 接到 iPhone，在「文件 → 浏览」确认磁盘出现，再从 PhotoCarry 的「打开硬盘或本机文件夹」选择与 Mac 相同的图库根目录 | 共用盘上的 `.photocarry`。可写时收藏、待删除和撤销都会随盘携带。已有只读图库也能浏览 |
-| iCloud 云盘 | 点「打开 iCloud 云盘文件夹」，在系统选择器中进入「浏览 → iCloud 云盘」并选择照片所在文件夹 | 按目录在本机保存索引、缩略图和收藏。首次扫描登记文件名和目录；在线原件在点开时按项获取，退出后可从最近图库继续 |
+| iCloud 云盘 | 点「打开 iCloud 云盘文件夹」，在系统选择器中进入「浏览 → iCloud 云盘」并选择照片所在文件夹 | 按目录在本机保存索引、缩略图和收藏。首次扫描登记文件名和目录。在线原件在点开时按项获取，退出后可从最近图库继续 |
 
 云端网格优先使用已缓存的缩略图和系统确认已下载的文件。在线项目显示文件名和云朵，点开可查看或重试。首次查看较大的在线视频需要等系统准备好该文件。云端视图的时间线起初使用文件修改时间。相册迁移适用于可写的本机或硬盘图库。
 
-外接硬盘需使用 iPhone 支持的数据线或转接器；供电不足时可使用带供电的集线器。T7 的 exFAT 是 iPhone 可识别的格式。[Apple 外接存储说明](https://support.apple.com/en-ca/guide/iphone/iph95baac91f/27/ios/27)
+手机端每页读取 120 项，按需解码可见缩略图，预览图最长边为 2,048 像素。收藏与待删除共用 Mac 的整理记录格式。导出清单或备份索引后，点底栏的分享按钮可存入「文件」。
+
+在 Mac 上只读打开 T7 的 106,191 项索引，连续 12 次打开并取首页的中位耗时为 7.5 毫秒。在本地测试目录，登记 4,000 个模拟 iCloud 占位文件耗时 0.48 秒，再次打开并取首页耗时 1.94 毫秒。这些数字测量索引操作。手机的下载速度取决于网络、文件大小和文件提供方。[iPhone 自动构建和模拟器记录](https://github.com/chicogong/photo-carry/actions/workflows/iphone.yml)
+
+外接硬盘需使用 iPhone 支持的数据线或转接器。供电不足时可使用带供电的集线器。T7 的 exFAT 是 iPhone 可识别的格式。[Apple 外接存储说明](https://support.apple.com/en-ca/guide/iphone/iph95baac91f/27/ios/27)
 
 ## 在 Mac 上试用
 
@@ -101,7 +105,7 @@ tool="/Applications/PhotoCarry.app/Contents/Helpers/photocarry"
 
 ## 源码与构建
 
-- Xcode 用户可打开 **PhotoCarry.xcodeproj**，选择 **PhotoCarry** 方案及 Mac、iPhone 或 iPad 目的地。手机工程最低 iOS / iPadOS 17，安装到个人设备时，在 Signing & Capabilities 选择自己的开发团队。运行 `Scripts/build-iphone.sh` 可生成设备版 IPA；运行 `Scripts/test-iphone.sh` 可在独立 iPhone 模拟器上验证文件夹选择、预览、收藏和最近图库。
+- Xcode 用户可打开 **PhotoCarry.xcodeproj**，选择 **PhotoCarry** 方案及 Mac、iPhone 或 iPad 目的地。手机工程最低 iOS / iPadOS 17，安装到个人设备时，在 Signing & Capabilities 选择自己的开发团队。运行 `Scripts/build-iphone.sh` 可生成设备版 IPA。运行 `Scripts/test-iphone.sh` 可在独立 iPhone 模拟器上验证文件夹选择、预览、收藏和最近图库。
 - Mac 使用 Swift、SwiftUI、AppKit、SQLite、ImageIO、AVFoundation、AVKit、PhotoKit 和 FSEvents。项目直接调用系统 SQLite，无第三方包下载。Swift Package 支持构建共享核心、Mac 可执行文件和 CLI。
 - 在本目录运行 `Scripts/build-mac.sh` 生成当前机器架构的 `dist/PhotoCarry.app`。运行 `PHOTOCARRY_UNIVERSAL=1 Scripts/build-mac.sh /新的输出目录` 可以生成双架构应用。构建和测试请使用带 Swift 6 的开发工具。
 - 运行 `Scripts/check-ui.sh` 在原生窗口验证视频播放、文件夹点击和整理操作。运行 `Scripts/test-mac.sh` 做核心功能回归。设置 `PHOTOCARRY_BENCHMARK=1` 后运行 `Scripts/test-mac.sh -c release --filter catalogScale`，可以复现百万条索引测试。50 GiB 稀疏视频夹具需在支持稀疏文件的 APFS 测试目录中显式启用。
