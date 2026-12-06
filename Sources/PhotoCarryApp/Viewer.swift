@@ -5,6 +5,16 @@ import SwiftUI
 #if canImport(PhotoCore)
     import PhotoCore
 #endif
+extension View {
+    @ViewBuilder func phoneTapTarget() -> some View {
+        #if os(iOS)
+        frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+        #else
+        self
+        #endif
+    }
+}
+
 struct Viewer: View {
     @ObservedObject var model: LibraryModel
     let item: Asset
@@ -183,9 +193,6 @@ struct Viewer: View {
             videoDetails = []
             let id = item.id
             do {
-                let original = try await offMain { try catalog.sourceURL(item.relativePath) }
-                guard !Task.isCancelled, model.viewed?.id == id else { return }
-                if !catalog.source.isCloud { source = original }
                 let url = try await catalog.preparePreview(item.relativePath)
                 guard !Task.isCancelled, model.viewed?.id == id else { return }
                 source = url
@@ -215,6 +222,10 @@ struct Viewer: View {
             } catch {
                 guard !Task.isCancelled, model.viewed?.id == id else { return }
                 problem = error.localizedDescription
+                if !catalog.source.isCloud, source == nil {
+                    let original = try? await offMain { try catalog.sourceURL(item.relativePath) }
+                    if !Task.isCancelled, model.viewed?.id == id { source = original }
+                }
             }
             if !catalog.source.isCloud, !item.isVideo, let idx = model.media.firstIndex(where: { $0.id == id }), model.media.indices.contains(idx + 1) {
                 let next = model.media[idx + 1]
@@ -330,7 +341,7 @@ struct Viewer: View {
             Button {
                 model.advance(-1)
             } label: {
-                Image(systemName: "chevron.left")
+                Image(systemName: "chevron.left").phoneTapTarget()
             }.accessibilityLabel("上一项")
             Text("\(model.offset+(model.media.firstIndex(where:{$0.id==item.id}) ?? 0)+1) / \(model.total)").font(
                 .caption.monospacedDigit()
@@ -338,7 +349,7 @@ struct Viewer: View {
             Button {
                 model.advance(1)
             } label: {
-                Image(systemName: "chevron.right")
+                Image(systemName: "chevron.right").phoneTapTarget()
             }.accessibilityLabel("下一项")
         }
     }
@@ -347,24 +358,24 @@ struct Viewer: View {
             Button {
                 model.mark(.favorite)
             } label: {
-                Label("收藏", systemImage: item.favorite ? "heart.fill" : "heart")
+                Label("收藏", systemImage: item.favorite ? "heart.fill" : "heart").phoneTapTarget()
             }.foregroundStyle(item.favorite ? Color.accentColor : Color.primary)
             Button {
                 model.mark(.keep)
             } label: {
-                Label("保留", systemImage: item.review == "keep" ? "checkmark.circle.fill" : "checkmark.circle")
+                Label("保留", systemImage: item.review == "keep" ? "checkmark.circle.fill" : "checkmark.circle").phoneTapTarget()
             }.foregroundStyle(item.review == "keep" ? Color.accentColor : Color.primary)
             if item.review == "pending" {
                 Button {
                     model.mark(.restore)
                 } label: {
-                    Label("恢复标记", systemImage: "arrow.uturn.backward.circle")
+                    Label("恢复标记", systemImage: "arrow.uturn.backward.circle").phoneTapTarget()
                 }
             } else {
                 Button {
                     model.mark(.pending)
                 } label: {
-                    Label("待删除", systemImage: "tray")
+                    Label("待删除", systemImage: "tray").phoneTapTarget()
                 }
             }
         }.disabled(!model.canEdit)
@@ -373,7 +384,7 @@ struct Viewer: View {
         Button {
             model.undo()
         } label: {
-            Label("撤销", systemImage: "arrow.uturn.backward")
+            Label("撤销", systemImage: "arrow.uturn.backward").phoneTapTarget()
         }.disabled(!model.canEdit)
     }
 }

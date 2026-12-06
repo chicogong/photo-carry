@@ -1,6 +1,6 @@
 # PhotoCarry · 随身硬盘相册
 
-PhotoCarry 0.3.1 可以直接浏览普通目录中的照片与视频。索引、缩略图、收藏、待删除标记和迁移映射都保存在所选图库根目录的 `.photocarry/`。同一块硬盘接到另一台设备后，重新授权该目录即可读取同一份图库。
+PhotoCarry 0.4.0 可以在 Mac 和 iPhone 上浏览普通目录中的照片与视频。硬盘图库的索引、缩略图、收藏、待删除标记和迁移映射都保存在所选图库根目录的 `.photocarry/`。同一块硬盘接到另一台设备后，重新授权该目录即可读取同一份图库。
 
 ![PhotoCarry 中的示例图库](Docs/图库预览.jpg)
 
@@ -18,6 +18,19 @@ Mac 版使用系统侧栏、工具栏和搜索框。单击目录行会选中并�
 open -n "/Volumes/T7/PhotoCarry.app" --args --read-only
 ```
 
+## 在 iPhone 上使用
+
+手机端要求 iOS 17 或更新版本。在已登录 Apple 开发账户的 Xcode 中打开 `PhotoCarry.xcodeproj`，选择 PhotoCarry 和自己的 iPhone，在 Signing & Capabilities 中选择团队，然后运行。首次配对按 Xcode 提示在手机上确认信任和开发者模式。完成配对后可用同一 Wi-Fi 安装更新。已签名项目也可运行 `Scripts/install-iphone.sh 开发团队ID 手机UDID`。随版本提供的 `PhotoCarry-unsigned.ipa` 是供签名的设备构建。[Apple 真机运行说明](https://developer.apple.com/documentation/xcode/running-your-app-on-simulated-or-physical-devices)
+
+| 图库位置 | 打开方式 | 索引和整理记录 |
+| --- | --- | --- |
+| T7 等移动硬盘 | 接到 iPhone，在「文件 → 浏览」确认磁盘出现，再从 PhotoCarry 的「打开硬盘或本机文件夹」选择与 Mac 相同的图库根目录 | 共用盘上的 `.photocarry`。可写时收藏、待删除和撤销都会随盘携带。已有只读图库也能浏览 |
+| iCloud 云盘 | 点「打开 iCloud 云盘文件夹」，在系统选择器中进入「浏览 → iCloud 云盘」并选择照片所在文件夹 | 按目录在本机保存索引、缩略图和收藏。首次扫描登记文件名和目录；在线原件在点开时按项获取，退出后可从最近图库继续 |
+
+云端网格优先使用已缓存的缩略图和系统确认已下载的文件。在线项目显示文件名和云朵，点开可查看或重试。首次查看较大的在线视频需要等系统准备好该文件。云端视图的时间线起初使用文件修改时间。相册迁移适用于可写的本机或硬盘图库。
+
+外接硬盘需使用 iPhone 支持的数据线或转接器；供电不足时可使用带供电的集线器。T7 的 exFAT 是 iPhone 可识别的格式。[Apple 外接存储说明](https://support.apple.com/en-ca/guide/iphone/iph95baac91f/27/ios/27)
+
 ## 在 Mac 上试用
 
 1. 打开交付包中的 **PhotoCarry.app**。Mac 版面向 macOS 14 或更新版本，包含 Apple Silicon 与 Intel 两种架构。本次用 Apple Silicon 实测，构建使用本地临时签名。
@@ -31,7 +44,7 @@ open -n "/Volumes/T7/PhotoCarry.app" --args --read-only
 
 ## 整理一张照片
 
-| 操作 | Mac | iPhone / iPad 工程 |
+| 操作 | Mac | iPhone / iPad |
 | --- | --- | --- |
 | 打开单项 | 点击缩略图，或方向键选中后按 Return | 点按缩略图 |
 | 上一项、下一项 | 方向键 | 左右滑动 |
@@ -88,7 +101,7 @@ tool="/Applications/PhotoCarry.app/Contents/Helpers/photocarry"
 
 ## 源码与构建
 
-- Xcode 用户可打开 **PhotoCarry.xcodeproj**，选择 **PhotoCarry** 方案及 Mac、iPhone 或 iPad 目的地。手机工程最低 iOS / iPadOS 17，安装到个人设备时，在 Signing & Capabilities 选择自己的开发团队。此交付包含移动端源码，真机验收状态见下方报告。
+- Xcode 用户可打开 **PhotoCarry.xcodeproj**，选择 **PhotoCarry** 方案及 Mac、iPhone 或 iPad 目的地。手机工程最低 iOS / iPadOS 17，安装到个人设备时，在 Signing & Capabilities 选择自己的开发团队。运行 `Scripts/build-iphone.sh` 可生成设备版 IPA；运行 `Scripts/test-iphone.sh` 可在独立 iPhone 模拟器上验证文件夹选择、预览、收藏和最近图库。
 - Mac 使用 Swift、SwiftUI、AppKit、SQLite、ImageIO、AVFoundation、AVKit、PhotoKit 和 FSEvents。项目直接调用系统 SQLite，无第三方包下载。Swift Package 支持构建共享核心、Mac 可执行文件和 CLI。
 - 在本目录运行 `Scripts/build-mac.sh` 生成当前机器架构的 `dist/PhotoCarry.app`。运行 `PHOTOCARRY_UNIVERSAL=1 Scripts/build-mac.sh /新的输出目录` 可以生成双架构应用。构建和测试请使用带 Swift 6 的开发工具。
 - 运行 `Scripts/check-ui.sh` 在原生窗口验证视频播放、文件夹点击和整理操作。运行 `Scripts/test-mac.sh` 做核心功能回归。设置 `PHOTOCARRY_BENCHMARK=1` 后运行 `Scripts/test-mac.sh -c release --filter catalogScale`，可以复现百万条索引测试。50 GiB 稀疏视频夹具需在支持稀疏文件的 APFS 测试目录中显式启用。

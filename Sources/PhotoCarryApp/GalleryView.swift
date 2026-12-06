@@ -64,38 +64,38 @@ struct GalleryView: View {
                     emptyState
                 } else {
                     GeometryReader { geometry in
-                            ScrollView {
-                                LazyVGrid(
-                                    columns: [GridItem(.adaptive(minimum: min(CGFloat(model.density), max(76, (geometry.size.width - 29) / 2))), spacing: 5)],
-                                    spacing: 5
-                                ) {
-                                    ForEach(model.media) { item in
-                                        if let cat = model.catalog {
-                                            Button {
-                                                model.view(item)
-                                            } label: {
-                                                ThumbnailCell(
-                                                    item: item, cat: cat, selected: item.id == model.selectedID,
-                                                    returnedFromPreview: cat.source.isCloud && model.viewed == nil && item.id == model.selectedID)
-                                            }.buttonStyle(.plain).id(item.id).accessibilityLabel(item.name)
-                                        }
+                        ScrollView {
+                            LazyVGrid(
+                                columns: [GridItem(.adaptive(minimum: min(CGFloat(model.density), max(76, (geometry.size.width - 29) / 2))), spacing: 5)],
+                                spacing: 5
+                            ) {
+                                ForEach(model.media) { item in
+                                    if let cat = model.catalog {
+                                        Button {
+                                            model.view(item)
+                                        } label: {
+                                            ThumbnailCell(
+                                                item: item, cat: cat, selected: item.id == model.selectedID,
+                                                returnedFromPreview: cat.source.isCloud && model.viewed == nil && item.id == model.selectedID)
+                                        }.buttonStyle(.plain).id(item.id).accessibilityLabel(item.name)
                                     }
-                                }.scrollTargetLayout().padding(.horizontal, 12)
-                            }.scrollPosition(id: $firstVisibleID, anchor: .top)
-                            .onChange(of: firstVisibleID) { _, id in
-                                guard model.viewed == nil, let id, model.topVisibleID != id else { return }
-                                model.topVisibleID = id
+                                }
+                            }.scrollTargetLayout().padding(.horizontal, 12)
+                        }.scrollPosition(id: $firstVisibleID, anchor: .top)
+                        .onChange(of: firstVisibleID) { _, id in
+                            guard model.viewed == nil, let id, model.topVisibleID != id else { return }
+                            model.topVisibleID = id
+                            model.persist()
+                        }.onChange(of: model.scrollRequest, initial: true) { _, request in
+                            if let request { firstVisibleID = request.id }
+                        }.simultaneousGesture(
+                            MagnificationGesture().onChanged { v in
+                                if baseDensity == nil { baseDensity = model.density }
+                                model.density = min(250, max(76, (baseDensity ?? 150) * v))
+                            }.onEnded { _ in
+                                baseDensity = nil
                                 model.persist()
-                            }.onChange(of: model.scrollRequest, initial: true) { _, request in
-                                if let request { firstVisibleID = request.id }
-                            }.simultaneousGesture(
-                                MagnificationGesture().onChanged { v in
-                                    if baseDensity == nil { baseDensity = model.density }
-                                    model.density = min(250, max(76, (baseDensity ?? 150) * v))
-                                }.onEnded { _ in
-                                    baseDensity = nil
-                                    model.persist()
-                                })
+                            })
                     }
                 }
             #endif
@@ -116,14 +116,14 @@ struct GalleryView: View {
                     Button {
                         model.go(-1)
                     } label: {
-                        Image(systemName: "chevron.left")
+                        Image(systemName: "chevron.left").phoneTapTarget()
                     }.disabled(model.offset == 0)
                     Text("\(model.offset/model.pageSize+1) / \((model.total+model.pageSize-1)/model.pageSize)")
                         .monospacedDigit()
                     Button {
                         model.go(1)
                     } label: {
-                        Image(systemName: "chevron.right")
+                        Image(systemName: "chevron.right").phoneTapTarget()
                     }.disabled(model.offset + model.pageSize >= model.total)
                 }
             }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 15).padding(.vertical, 8)
@@ -219,10 +219,10 @@ struct GalleryView: View {
             )
             Button(model.catalog?.source.isCloud == true ? "重建云端文件目录" : "重新读取全部媒体元数据") { model.startScan(rebuild: true) }.disabled(model.scanning || !model.canEdit)
             if model.catalog?.source.isCloud != true {
-            Button("Apple 相册迁移…") {
-                model.report = nil
-                model.transferSheet = true
-            }.disabled(!model.canEdit)
+                Button("Apple 相册迁移…") {
+                    model.report = nil
+                    model.transferSheet = true
+                }.disabled(!model.canEdit)
             }
             Button("导出关系清单") {
                 model.writeAction(afterScan: true) { cat in "已保存 " + (try cat.exportManifest()).lastPathComponent }

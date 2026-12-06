@@ -74,6 +74,8 @@ struct RecentLibrary: Codable, Identifiable {
     private var fetching = false
     private var refreshAfterFetch = false
     private var scanToken = UUID()
+    private var inBackground = false
+    private var resumeAfterCancellation = false
     private var queuedChanges = Set<String>()
     private var rescanAll = false
     private var savedLocations = [String: LocationPrefs]()
@@ -299,6 +301,7 @@ struct RecentLibrary: Codable, Identifiable {
         refreshAfterFetch = false
         countReady = false
         mobileTab = 0
+        resumeAfterCancellation = false
     }
     private func scopedReset() {
         topVisibleID = nil
@@ -309,12 +312,23 @@ struct RecentLibrary: Codable, Identifiable {
         reviewMode = false
         showInfo = false
     }
+    func enterBackground() {
+        inBackground = true
+        resumeAfterCancellation = false
+        pause(remember: false)
+        persist(now: true)
+    }
     func checkConnection(resume: Bool = false) {
+        if resume { inBackground = false }
         guard let cat = catalog else { return }
         Task {
             do {
                 try await offMain { try cat.checkConnection() }
-                if resume, catalog === cat, !scanning, !paused {
+                if resume, catalog === cat, !inBackground, !paused {
+                    if scanning {
+                        resumeAfterCancellation = scanTask?.isCancelled == true
+                        return
+                    }
                     let work = try await offMain { try cat.startupWork() }
                     guard catalog === cat else { return }
                     if work != .none { startScan(metadataOnly: work == .metadata) } else { checkFolderOnReturn() }
@@ -345,7 +359,7 @@ struct RecentLibrary: Codable, Identifiable {
         runQueuedChanges()
     }
     private func runQueuedChanges() {
-        guard !scanning, !migrating, !paused, rescanAll || !queuedChanges.isEmpty else { return }
+        guard !inBackground, !scanning, !migrating, !paused, rescanAll || !queuedChanges.isEmpty else { return }
         let paths = queuedChanges
         queuedChanges.removeAll()
         let full = rescanAll
@@ -354,7 +368,7 @@ struct RecentLibrary: Codable, Identifiable {
     }
     func startScan(rebuild: Bool = false, folders: [String] = [], metadataOnly: Bool = false, changedOnly: Bool = false)
     {
-        guard let cat = catalog, !scanning, !migrating, !cat.readOnly || cat.transient else { return }
+        guard !inBackground, let cat = catalog, !scanning, !migrating, !cat.readOnly || cat.transient else { return }
         let resuming = paused && !rebuild && folders.isEmpty
         paused = false
         UserDefaults.standard.removeObject(forKey: pauseKey)
@@ -434,13 +448,19 @@ struct RecentLibrary: Codable, Identifiable {
             guard scanToken == token else { return }
             scanning = false
             readingMetadata = false
-            if !paused, let folder = selection.folder { loadFolderLinks(folder, in: cat) }
-            runQueuedChanges()
+            if resumeAfterCancellation, !inBackground {
+                resumeAfterCancellation = false
+                checkConnection(resume: true)
+            } else if !inBackground {
+                if !paused, let folder = selection.folder { loadFolderLinks(folder, in: cat) }
+                runQueuedChanges()
+            }
         }
     }
     func pause(remember: Bool = true) {
         guard scanning else { return }
         if remember {
+            resumeAfterCancellation = false
             paused = true
             UserDefaults.standard.set(true, forKey: pauseKey)
         }
@@ -497,6 +517,7 @@ struct RecentLibrary: Codable, Identifiable {
     }
     private func loadFolderLinks(_ folder: String, in cat: Catalog) {
         linkTask?.cancel()
+        guard !cat.source.isCloud else { checkingLinks = false; return }
         checkingLinks = true
         linkTask = Task {
             do {

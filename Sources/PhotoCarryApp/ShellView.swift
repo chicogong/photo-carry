@@ -10,7 +10,6 @@ import UniformTypeIdentifiers
     import UIKit
 #endif
 
-private let accent = Color.accentColor
 struct ShellView: View {
     @ObservedObject var model: LibraryModel
     @Environment(\.scenePhase) private var phase
@@ -70,10 +69,7 @@ struct ShellView: View {
             #else
                 .onChange(of: phase) { _, p in
                     if p == .active { model.checkConnection(resume: true) }
-                    if p == .background {
-                        model.pause(remember: false)
-                        model.persist(now: true)
-                    }
+                    if p == .background { model.enterBackground() }
                 }
             #endif
         .onOpenURL { url in if url.isFileURL { model.open(url) } }.fileImporter(
