@@ -8,10 +8,16 @@ import SwiftUI
 typealias ViewState<Value> = SwiftUI.State<Value>
 
 @main enum Smoke {
+    @MainActor static weak var observed: LibraryModel?
     @MainActor static func wait(_ reason: String, _ predicate: () -> Bool) async throws {
-        for _ in 0..<160 {
+        for _ in 0..<2000 {
             if predicate() { return }
-            try await Task.sleep(nanoseconds: 50_000_000)
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        if let m = observed {
+            print(
+                "UI state", m.scanning, m.loadingPage, m.countReady, m.media.count, m.total, m.notice, m.error ?? "",
+                (try? m.catalog?.count()) ?? -1)
         }
         throw CarryError("Timed out: " + reason)
     }
@@ -23,6 +29,98 @@ typealias ViewState<Value> = SwiftUI.State<Value>
         view.cacheDisplay(in: view.bounds, to: rep)
         try rep.representation(using: .png, properties: [:])!.write(to: file)
     }
+    @MainActor static func outline(in view: NSView) -> NSOutlineView? {
+        if let outline = view as? NSOutlineView { return outline }
+        return view.subviews.lazy.compactMap { outline(in: $0) }.first
+    }
+    @MainActor static func gallery(in view: NSView) -> NSCollectionView? {
+        if let grid = view as? NSCollectionView { return grid }
+        return view.subviews.lazy.compactMap { gallery(in: $0) }.first
+    }
+    @MainActor static func row(_ path: String, in table: NSOutlineView) -> Int? {
+        (0..<table.numberOfRows).first { (table.item(atRow: $0) as? FolderOutline.Node)?.path == path }
+    }
+    // Dispatch through the window so an overlay, wrong scroll offset, dead trailing area or
+    // incorrect row boundary makes this test fail the same way a physical mouse click does.
+    @MainActor static func click(_ point: NSPoint, table: NSView, window: NSWindow) throws {
+        let location = table.convert(point, to: nil)
+        guard table.visibleRect.contains(point) else { throw CarryError("Click is outside visible rows") }
+        func event(_ type: NSEvent.EventType) -> NSEvent {
+            NSEvent.mouseEvent(
+                with: type, location: location, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        }
+        NSApp.postEvent(event(.leftMouseUp), atStart: true)
+        window.sendEvent(event(.leftMouseDown))
+    }
+    @MainActor static func select(
+        _ path: String, _ x: CGFloat, _ y: CGFloat, table: NSOutlineView, window: NSWindow, model: LibraryModel
+    ) async throws {
+        try await wait("visible folder") { row(path, in: table) != nil }
+        let index = row(path, in: table)!
+        table.scrollRowToVisible(index)
+        try await Task.sleep(nanoseconds: 32_000_000)
+        let rect = table.rect(ofRow: index).intersection(table.visibleRect)
+        let point = NSPoint(x: rect.minX + rect.width * x, y: rect.minY + rect.height * y)
+        try await wait("folder row is exposed to mouse events") {
+            let hit = window.contentView?.hitTest(table.convert(point, to: nil))
+            return hit === table || hit?.isDescendant(of: table) == true
+        }
+        guard table.row(at: point) == row(path, in: table) else {
+            throw CarryError("A visible directory moved under the pointer")
+        }
+        let t = Date()
+        try click(point, table: table, window: window)
+        try await wait("clicked folder selected and matching page published") {
+            model.selection.folder == path && !model.loadingPage
+                && model.media.allSatisfy { $0.relativePath.hasPrefix(path + "/") }
+        }
+        let shown = Date()
+        try await wait("directory total") { model.countReady }
+        guard table.selectedRow == row(path, in: table) else {
+            throw CarryError("Highlight and selected folder differ")
+        }
+        print(
+            "MOUSE_TO_PAGE_MS", Int(shown.timeIntervalSince(t) * 1000), "WITH_COUNT",
+            Int(Date().timeIntervalSince(t) * 1000))
+        fflush(stdout)
+    }
+    @MainActor static func expand(_ path: String, table: NSOutlineView, window: NSWindow) async throws {
+        try await wait("expandable parent") { row(path, in: table) != nil }
+        let r = row(path, in: table)!
+        table.scrollRowToVisible(r)
+        let disclosure = table.frameOfOutlineCell(atRow: r)
+        if !table.isItemExpanded(table.item(atRow: r)) {
+            try click(NSPoint(x: disclosure.midX, y: disclosure.midY), table: table, window: window)
+        }
+        try await wait("disclosure click") { table.isItemExpanded(table.item(atRow: r)) }
+    }
+    @MainActor static func realDrive(_ path: String, model: LibraryModel, host: NSView, window: NSWindow) async throws {
+        let root = URL(fileURLWithPath: path, isDirectory: true)
+        model.open(root, access: .existingReadOnly)
+        try await wait("read-only drive page") {
+            model.catalog?.readOnly == true && model.countReady && !model.loadingPage
+        }
+        guard let cat = model.catalog, !model.scanning, let table = outline(in: host) else {
+            throw CarryError("Missing read-only sidebar")
+        }
+        let roots = try cat.childFolders(limit: 128)
+        guard roots.count >= 2 else { throw CarryError("Test requires two drive folders") }
+        let nested = try cat.childFolders(of: roots[0], limit: 16)
+        for x: CGFloat in [0.48, 0.94, 0.70] {
+            try await select(roots[0], x, 0.08, table: table, window: window, model: model)
+            try await select(roots[1], x, 0.92, table: table, window: window, model: model)
+        }
+        if nested.count >= 2 {
+            try await expand(roots[0], table: table, window: window)
+            for child in nested.prefix(4) {
+                try await select(child, 0.90, 0.54, table: table, window: window, model: model)
+            }
+        }
+        guard cat.readOnly, !model.scanning else { throw CarryError("Read-only session unexpectedly started a scan") }
+        model.close()
+        print("READ_ONLY_DRIVE_MOUSE PASS")
+    }
     @MainActor static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
@@ -30,10 +128,13 @@ typealias ViewState<Value> = SwiftUI.State<Value>
         let root = URL(fileURLWithPath: args[1])
         let out = URL(fileURLWithPath: args[2])
         let model = LibraryModel()
+        observed = model
         let host = NSHostingView(rootView: ShellView(model: model).environment(\.locale, Locale(identifier: "zh-Hans")))
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1090, height: 710), styleMask: [.titled, .closable, .resizable],
             backing: .buffered, defer: false)
+        host.sizingOptions = []
+        window.contentMinSize = NSSize(width: 740, height: 490)
         window.contentView = host
         window.setFrameOrigin(NSPoint(x: -1350, y: 100))
         window.makeKeyAndOrderFront(nil)
@@ -41,6 +142,11 @@ typealias ViewState<Value> = SwiftUI.State<Value>
             do {
                 try await Task.sleep(nanoseconds: 500_000_000)
                 try capture(host, out.appendingPathComponent("welcome.png"))
+                for i in 0..<65 {
+                    try FileManager.default.createDirectory(
+                        at: root.appendingPathComponent(String(format: "街巷/子目录-%02d", i)),
+                        withIntermediateDirectories: true)
+                }
                 model.open(root)
                 try await wait("first gallery page") {
                     model.error != nil || (model.media.count == 7 && !model.scanning)
@@ -50,7 +156,23 @@ typealias ViewState<Value> = SwiftUI.State<Value>
                 try await Task.sleep(nanoseconds: 800_000_000)
                 try capture(host, out.appendingPathComponent("gallery.png"))
                 let item = model.media.first(where: { !$0.isVideo })!
-                model.view(item)
+                guard let grid = gallery(in: host), let idx = model.media.firstIndex(where: { $0.id == item.id }) else {
+                    throw CarryError("Native gallery missing")
+                }
+                let index = IndexPath(item: idx, section: 0)
+
+                try await wait("visible thumbnail cell") { grid.item(at: index) != nil && grid.visibleRect.width > 100 }
+                guard let rect = grid.collectionViewLayout?.layoutAttributesForItem(at: index)?.frame else {
+                    throw CarryError("Thumbnail had no hit target")
+                }
+                let firstRow = (0..<model.media.count).compactMap {
+                    grid.collectionViewLayout?.layoutAttributesForItem(at: IndexPath(item: $0, section: 0))?.frame
+                }.filter { abs($0.minY - rect.minY) < 1 }.sorted { $0.minX < $1.minX }
+                guard firstRow.count >= 3, firstRow[1].minX - firstRow[0].maxX < 9 else {
+                    throw CarryError("Incorrect gallery columns or spacing")
+                }
+                try click(NSPoint(x: rect.midX, y: rect.midY), table: grid, window: window)
+                try await wait("mouse opened the chosen photo") { model.viewed?.id == item.id }
                 try await Task.sleep(nanoseconds: 500_000_000)
                 try capture(host, out.appendingPathComponent("viewer.png"))
                 let event = NSEvent.keyEvent(
@@ -65,7 +187,18 @@ typealias ViewState<Value> = SwiftUI.State<Value>
                     model.viewed?.id == item.id && (try? model.catalog?.asset(id: item.id)?.review) == ""
                 }
                 model.viewed = nil
-                model.change(.all, folder: "海岸")
+                guard let table = outline(in: host) else { throw CarryError("Native outline missing") }
+                for size in [NSSize(width: 1090, height: 710), NSSize(width: 810, height: 520)] {
+                    window.setContentSize(size)
+                    for (x, y) in [(0.49, 0.08), (0.94, 0.92), (0.72, 0.50)] {
+                        try await select("山野", x, y, table: table, window: window, model: model)
+                        try await select("海岸", x, y, table: table, window: window, model: model)
+                    }
+                }
+                try await expand("街巷", table: table, window: window)
+                try await select("街巷/子目录-62", 0.94, 0.80, table: table, window: window, model: model)
+                try await select("街巷/子目录-05", 0.70, 0.15, table: table, window: window, model: model)
+                try await select("海岸", 0.87, 0.15, table: table, window: window, model: model)
                 try await wait("folder navigation") { model.media.count == 3 }
                 model.search("灯塔")
                 try await wait("search") { model.media.count == 1 && model.media[0].name == "暮色灯塔.jpg" }
@@ -75,6 +208,39 @@ typealias ViewState<Value> = SwiftUI.State<Value>
                 try FileManager.default.copyItem(at: root.appendingPathComponent("山野/山脊晨光.jpg"), to: addition)
                 try await wait("automatic FSEvents refresh") { model.total == 8 }
                 model.close()
+                model.open(root)
+                try await wait("completed catalog reopens without restarting scanner") {
+                    model.total == 8 && !model.scanning
+                }
+                model.close()
+                // A real scan is in flight while clicks alternate between two pre-indexed folders.
+                let inbox = root.appendingPathComponent("新入库", isDirectory: true)
+                try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+                let source = root.appendingPathComponent("山野/山脊晨光.jpg")
+                for i in 0..<1200 {
+                    try FileManager.default.linkItem(at: source, to: inbox.appendingPathComponent("\(i).jpg"))
+                }
+                model.open(root)
+                try await wait("known folders initially available") { model.catalog != nil && model.countReady }
+                if !model.scanning { model.startScan(rebuild: true) }
+                guard model.scanning, let busyTable = outline(in: host) else {
+                    throw CarryError("Missing concurrent scan")
+                }
+                try await select("海岸", 0.88, 0.15, table: busyTable, window: window, model: model)
+                try await select("山野", 0.90, 0.82, table: busyTable, window: window, model: model)
+                model.pause()
+                try await wait("scan pause") { !model.scanning }
+                model.close()
+                model.open(root)
+                try await wait("last folder restored after reopening") {
+                    model.selection.folder == "山野" && model.countReady && !model.scanning
+                }
+                model.close()
+                print("SCANNING_MOUSE PASS")
+                fflush(stdout)
+                if let path = ProcessInfo.processInfo.environment["PHOTOCARRY_UI_READONLY_ROOT"] {
+                    try await realDrive(path, model: model, host: host, window: window)
+                }
                 print("UI_SMOKE PASS welcome gallery viewer keyboard-D undo-position folder-search FSEvents close")
                 exit(0)
             } catch {

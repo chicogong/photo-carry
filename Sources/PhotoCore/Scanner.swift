@@ -27,17 +27,23 @@ struct FileStamp {
     let mtime: Double
     let inode: String
     let url: URL
-    init?(url: URL, folder: String, stat value: stat) {
-        guard let kind = MediaKind.identify(url.pathExtension), value.st_mode & S_IFMT == S_IFREG else { return nil }
-        self.kind = kind
+    init?(url: URL, folder: String, size: Int64, mtime: Double, inode: UInt64) {
+        guard let kind = MediaKind.identify(url.pathExtension) else { return nil }
         self.url = url
         self.folder = folder
+        self.kind = kind
+        self.size = size
+        self.mtime = mtime
+        self.inode = String(inode)
         name = url.lastPathComponent
         path = folder.isEmpty ? name : folder + "/" + name
         stem = url.deletingPathExtension().lastPathComponent.lowercased()
-        size = value.st_size
-        mtime = Double(value.st_mtimespec.tv_sec) + Double(value.st_mtimespec.tv_nsec) / 1e9
-        inode = String(value.st_ino)
+    }
+    init?(url: URL, folder: String, stat value: stat) {
+        guard value.st_mode & S_IFMT == S_IFREG else { return nil }
+        self.init(
+            url: url, folder: folder, size: value.st_size,
+            mtime: Double(value.st_mtimespec.tv_sec) + Double(value.st_mtimespec.tv_nsec) / 1e9, inode: value.st_ino)
     }
 }
 
@@ -46,10 +52,11 @@ struct Metadata {
     var latitude: SQL = .null
     var longitude: SQL = .null
     var live = ""
-    init(_ file: FileStamp) {
+    init(date: Double) { self.date = date }
+    init(_ file: FileStamp, reading url: URL) {
         date = file.mtime
         if file.kind == .video {
-            let av = AVURLAsset(url: file.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
+            let av = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
             if let d = av.creationDate?.dateValue { date = d.timeIntervalSince1970 }
             let metadata = av.metadata(forFormat: .quickTimeMetadata)
             live = metadata.first(where: { $0.identifier == .quickTimeMetadataContentIdentifier })?.stringValue ?? ""
@@ -67,8 +74,7 @@ struct Metadata {
             return
         }
         guard file.kind != .sidecar,
-            let source = CGImageSourceCreateWithURL(
-                file.url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+            let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
             let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any]
         else { return }
         if let dict = properties[kCGImagePropertyMakerAppleDictionary as String] as? [String: Any] {
@@ -97,136 +103,308 @@ public struct ScanProgress: Sendable {
     public let folder: String
     public let finished: Bool
     public let warnings: Int
+    public var readingMetadata = false
+    public var directoriesChanged = false
+    public init(
+        scanned: Int, folder: String, finished: Bool, warnings: Int, readingMetadata: Bool = false,
+        directoriesChanged: Bool = false
+    ) {
+        self.scanned = scanned
+        self.folder = folder
+        self.finished = finished
+        self.warnings = warnings
+        self.readingMetadata = readingMetadata
+        self.directoriesChanged = directoriesChanged
+    }
 }
 
+private struct DirectoryInventory {
+    let path: String
+    let stamp: Double
+    let children: [String]
+    let files: [FileStamp]
+    init(root: URL, path: String) throws {
+        self.path = path
+        let dir = try Disk.child(root, path)
+        let keys: Set<URLResourceKey> = [
+            .isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey, .contentModificationDateKey, .fileSizeKey,
+            .fileIdentifierKey,
+        ]
+        stamp =
+            try dir.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?
+            .timeIntervalSince1970 ?? 0
+        let entries = try Disk.fm.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: Array(keys), options: .skipsHiddenFiles)
+        var children = [String]()
+        var files = [FileStamp]()
+        for url in entries {
+            let name = url.lastPathComponent
+            if name.hasPrefix(".") || Disk.isPackage(name) { continue }
+            let v = try url.resourceValues(forKeys: keys)
+            guard v.isSymbolicLink != true else { continue }
+            if v.isDirectory == true {
+                children.append(path.isEmpty ? name : path + "/" + name)
+            } else if v.isRegularFile == true, MediaKind.identify(url.pathExtension) != nil {
+                if let size = v.fileSize, let time = v.contentModificationDate,
+                    let f = FileStamp(
+                        url: url, folder: path, size: Int64(size), mtime: time.timeIntervalSince1970,
+                        inode: v.fileIdentifier ?? 0)
+                {
+                    files.append(f)
+                } else if let st = try Disk.node(url), let f = FileStamp(url: url, folder: path, stat: st) {
+                    files.append(f)
+                } else {
+                    throw CarryError("目录内容在读取时发生变化")
+                }
+            }
+        }
+        self.children = children
+        self.files = files.sorted { $0.name.utf8.lexicographicallyPrecedes($1.name.utf8) }
+    }
+}
+
+public enum StartupWork { case inventory, metadata, none }
+
 extension Catalog {
+    public func startupWork() throws -> StartupWork {
+        guard !readOnly || transient else { return .none }
+        if try !reader.run("SELECT 1 FROM scan_job LIMIT 1").isEmpty { return .inventory }
+        if try !reader.run("SELECT 1 FROM sqlite_master WHERE name='file_probe'").isEmpty,
+            try !reader.run("SELECT 1 FROM file_probe LIMIT 1").isEmpty
+        {
+            return .metadata
+        }
+        if try !reader.run(
+            "SELECT 1 FROM settings WHERE key='inventoried' UNION ALL SELECT 1 FROM assets UNION ALL SELECT 1 FROM folders LIMIT 1"
+        ).isEmpty {
+            return .none
+        }
+        return .inventory
+    }
+    public func folderChangedSinceScan(_ path: String) throws -> Bool {
+        guard try !reader.run("SELECT 1 FROM sqlite_master WHERE name='folder_stamp'").isEmpty,
+            let stored = try reader.run("SELECT stamp FROM folder_stamp WHERE path=?", [.text(path)]).first
+        else { return false }
+        let url = try Disk.child(root, path)
+        return try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?
+            .timeIntervalSince1970 != stored[0].double
+    }
     public func prioritize(folder: String) throws {
         guard !readOnly || transient, !folder.isEmpty else { return }
-        try db.run("UPDATE scan_queue SET priority=1 WHERE path=?", [.text(folder)])
-    }
-
-    /// Completed batches are durable. Cancellation leaves the current directory on the queue.
-    public func scan(
-        rebuild: Bool = false, folders requested: [String] = [], cancelled: () -> Bool = { false },
-        progress: (ScanProgress) -> Void = { _ in }
-    ) throws {
-        guard !readOnly || transient else { throw CarryError("已索引的只读图库支持直接浏览。") }
-        try checkConnection()
-        var lockFile: Int32 = -1
-        if !transient {
-            let url = management.appendingPathComponent("scan.lock")
-            try Disk.regular(url, managed: true)
-            lockFile = Darwin.open(url.path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
-            guard lockFile >= 0 else { throw CarryError("无法取得索引写入权限。") }
-            guard flock(lockFile, LOCK_EX | LOCK_NB) == 0 else {
-                Darwin.close(lockFile)
-                throw CarryError("另一项扫描正在运行。")
-            }
-        }
-        defer { if lockFile >= 0 { Darwin.close(lockFile) } }
-        var scopes = requested.sorted()
-        for path in scopes { _ = try Disk.components(path) }
-        if rebuild || scopes.contains("") { scopes = [] }
-        let requestedPaths = scopes
-        scopes = requestedPaths.filter { path in !requestedPaths.contains { parent in path.hasPrefix(parent + "/") } }
-        let run = try db.transaction {
-            if rebuild {
-                try db.run("DELETE FROM scan_queue")
-                try db.run("DELETE FROM scan_job")
-            }
-            if let existing = try db.run("SELECT run FROM scan_job").first { return existing[0].string }
-            let id = UUID().uuidString
-            let pathJSON = String(decoding: try JSONEncoder().encode(scopes), as: UTF8.self)
-            try db.run(
-                "INSERT INTO scan_job(run,force,scope) VALUES(?,?,?)",
-                [.text(id), .int(rebuild ? 1 : 0), .text(pathJSON)])
-            for path in scopes.isEmpty ? [""] : scopes {
-                try db.run("INSERT OR REPLACE INTO scan_queue VALUES(?,0)", [.text(path)])
-            }
-            return id
-        }
-        let persisted = try db.run("SELECT force,scope FROM scan_job")[0]
-        let probeAgain = persisted[0].integer != 0
-        scopes = try JSONDecoder().decode([String].self, from: Data(persisted[1].string.utf8))
-        var scanned = Int(try db.run("SELECT processed FROM scan_job").first?[0].integer ?? 0)
-        while let row = try db.run("SELECT path FROM scan_queue ORDER BY priority DESC,rowid LIMIT 1").first {
-            if cancelled() { throw CancellationError() }
-            try checkConnection()
-            let folder = row[0].string
-            var batch = [FileStamp]()
-            var subfolders = [String]()
-            var enumerationError: Error?
-            var prepared = [(FileStamp, Metadata?)]()
-            var firstDirectoryPublished = false
-            func saveDirectories() throws {
-                try db.transaction {
-                    for child in subfolders {
-                        let name = (child as NSString).lastPathComponent
-                        try db.run(
-                            "INSERT INTO folders VALUES(?,?,?,?) ON CONFLICT(path) DO UPDATE SET seen=excluded.seen",
-                            [.text(child), .text(folder), .text(name), .text(run)])
-                        try db.run("INSERT OR IGNORE INTO scan_queue(path) VALUES(?)", [.text(child)])
-                    }
-                }
-                subfolders.removeAll(keepingCapacity: true)
-            }
-            func flush() throws {
-                if cancelled() { throw CancellationError() }
-                if !subfolders.isEmpty { try saveDirectories() }
-                for entry in try prepare(batch, force: probeAgain) { prepared.append(entry) }
-                try db.transaction {
-                    for item in prepared { try upsert(item.0, metadata: item.1, run: run) }
-                }
-                scanned += batch.count
-                progress(ScanProgress(scanned: scanned, folder: folder, finished: false, warnings: 0))
-                batch.removeAll(keepingCapacity: true)
-                subfolders.removeAll(keepingCapacity: true)
-                prepared.removeAll(keepingCapacity: true)
-            }
-            do {
-                let directory = try Disk.child(root, folder)
-                guard
-                    let walker = Disk.fm.enumerator(
-                        at: directory, includingPropertiesForKeys: nil,
-                        options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants, .skipsPackageDescendants],
-                        errorHandler: { _, error in
-                            enumerationError = error
-                            return false
-                        })
-                else { throw CarryError("目录读取失败。") }
-                for case let url as URL in walker {
-                    if cancelled() { throw CancellationError() }
-                    let name = url.lastPathComponent
-                    if name.hasPrefix(".") || Disk.isPackage(name) { continue }
-                    guard let st = try Disk.node(url) else { continue }
-                    if st.st_mode & S_IFMT == S_IFDIR {
-                        subfolders.append(folder.isEmpty ? name : folder + "/" + name)
-                        if folder.isEmpty && !firstDirectoryPublished {
-                            try saveDirectories()
-                            firstDirectoryPublished = true
-                            progress(ScanProgress(scanned: scanned, folder: "", finished: false, warnings: 0))
-                        }
-                    } else if let item = FileStamp(url: url, folder: folder, stat: st) {
-                        batch.append(item)
-                    }
-                    if batch.count + subfolders.count >= 128 { try flush() }
-                }
-                try flush()
-                if let error = enumerationError { throw error }
-            } catch is CancellationError { throw CancellationError() } catch {
-                try checkConnection()
-                try db.run("UPDATE scan_job SET failed=failed+1")
-            }
-            try db.transaction {
-                try regroup(folder: folder, run: run)
-                try db.run("DELETE FROM scan_queue WHERE path=?", [.text(folder)])
-                try db.run("UPDATE scan_job SET processed=?", [.int(Int64(scanned))])
-            }
-        }
-        try checkConnection()
-        let failures = Int(try db.run("SELECT failed FROM scan_job").first?[0].integer ?? 0)
+        guard let job = try reader.run("SELECT scope FROM scan_job LIMIT 1").first else { return }
+        let scope = try JSONDecoder().decode([String].self, from: Data(job[0].string.utf8))
+        guard
+            scope.isEmpty || scope.contains("") || scope.contains(where: { folder == $0 || folder.hasPrefix($0 + "/") })
+        else { return }
         try db.transaction {
-            if failures == 0 {
+            try db.run("INSERT OR REPLACE INTO settings VALUES('scanFocus',?)", [.text(folder)])
+            var ancestor = ""
+            for name in try Disk.components(folder) {
+                ancestor = ancestor.isEmpty ? name : ancestor + "/" + name
+                try db.run("UPDATE scan_queue SET priority=2 WHERE path=? AND priority<2", [.text(ancestor)])
+            }
+            try db.run(
+                "UPDATE scan_queue SET priority=1 WHERE priority=0 AND path>=? AND path<?",
+                [.text(folder + "/"), .text(folder + "0")])
+        }
+    }
+    public func scan(
+        rebuild: Bool = false, folders requested: [String] = [], includeMetadata: Bool = true,
+        changedOnly: Bool = false, cancelled: () -> Bool = { false }, progress: (ScanProgress) -> Void = { _ in }
+    ) throws {
+        guard !readOnly || transient else { throw CarryError("只读图库支持直接浏览。") }
+        try checkConnection()
+        let fd = try scanLock()
+        defer { if fd >= 0 { Darwin.close(fd) } }
+        let input = Set(requested)
+        for path in input { _ = try Disk.components(path) }
+        let scope =
+            changedOnly
+            ? input.sorted()
+            : input.filter { path in !input.contains("") && !input.contains(where: { path.hasPrefix($0 + "/") }) }
+                .sorted()
+        let job = try db.transaction { () -> Row in
+            if rebuild { try db.script("DELETE FROM scan_queue; DELETE FROM scan_cursor; DELETE FROM scan_job;") }
+            if let row = try db.run("SELECT run,force,scope,processed,failed FROM scan_job").first { return row }
+            let id = UUID().uuidString
+            let paths = rebuild ? [] : scope
+            let json = String(decoding: try JSONEncoder().encode(paths), as: UTF8.self)
+            try db.run(
+                "INSERT INTO scan_job(run,force,scope) VALUES(?,?,?)", [.text(id), .int(rebuild ? 1 : 0), .text(json)])
+            try db.run("DELETE FROM settings WHERE key IN ('shallowRun','scanFocus')")
+            if changedOnly && !rebuild { try db.run("INSERT INTO settings VALUES('shallowRun',?)", [.text(id)]) }
+            for path in paths.isEmpty ? [""] : paths {
+                try db.run("INSERT OR IGNORE INTO scan_queue(path) VALUES(?)", [.text(path)])
+            }
+            return [.text(id), .int(rebuild ? 1 : 0), .text(json), .int(0), .int(0)]
+        }
+        let run = job[0].string
+        let force = job[1].integer != 0
+        let scopes = try JSONDecoder().decode([String].self, from: Data(job[2].string.utf8))
+        let shallow = try !db.run("SELECT 1 FROM settings WHERE key='shallowRun' AND value=?", [.text(run)]).isEmpty
+        var focus: String?
+        var scanned = Int(job[3].integer)
+        var warnings = Int(job[4].integer)
+        var lastCheck = Date.distantPast
+        func check() throws {
+            if cancelled() { throw CancellationError() }
+            if Date().timeIntervalSince(lastCheck) > 1 {
+                try checkConnection()
+                lastCheck = Date()
+            }
+        }
+        func saveChildren(_ inventory: DirectoryInventory, _ priority: Int64) throws {
+            let previous =
+                shallow
+                ? Set(
+                    try db.run("SELECT path FROM folders WHERE parent=?", [.text(inventory.path)]).map { $0[0].string })
+                : []
+            for child in inventory.children {
+                if shallow && previous.contains(child) { continue }
+                let key: [SQL] = [
+                    .text(child), .text(inventory.path), .text((child as NSString).lastPathComponent), .text(run),
+                ]
+                try db.run(
+                    "INSERT INTO folders VALUES(?,?,?,?) ON CONFLICT(path) DO UPDATE SET seen=excluded.seen", key)
+                let isFocus = focus == child || focus?.hasPrefix(child + "/") == true
+                try db.run(
+                    "INSERT OR IGNORE INTO scan_queue(path,priority) VALUES(?,?)",
+                    [.text(child), .int(isFocus ? 2 : min(priority, 1))])
+            }
+            if shallow {
+                for removed in previous.subtracting(inventory.children) {
+                    let range: [SQL] = [.text(removed + "/"), .text(removed + "0")]
+                    try db.run("UPDATE assets SET missing=1 WHERE path>=? AND path<? AND missing=0", range)
+                    try db.run("DELETE FROM folders WHERE path=? OR (path>=? AND path<?)", [.text(removed)] + range)
+                }
+            }
+        }
+        func finish(_ inventory: DirectoryInventory, _ known: [String: Row]) throws {
+            let args: [SQL] = [.text(run), .text(inventory.path)]
+            try db.run(
+                "UPDATE assets SET seen=?,missing=0 WHERE folder=? AND (seen<>? OR missing!=0)", args + [.text(run)])
+            let present = Set(inventory.files.map(\.name))
+            for name in known.keys where !present.contains(name) {
+                try db.run(
+                    "UPDATE assets SET missing=1 WHERE path=?",
+                    [.text(inventory.path.isEmpty ? name : inventory.path + "/" + name)])
+            }
+            try regroup(folder: inventory.path, run: run)
+            try db.run(
+                "INSERT OR REPLACE INTO folder_stamp VALUES(?,?)", [.text(inventory.path), .real(inventory.stamp)])
+            try db.run("DELETE FROM scan_queue WHERE path=?", [.text(inventory.path)])
+            try db.run("DELETE FROM scan_cursor WHERE folder=?", [.text(inventory.path)])
+        }
+        func knownFiles(_ folder: String) throws -> [String: Row] {
+            try db.run("SELECT name,size,mtime FROM assets WHERE folder=?", [.text(folder)]).reduce(into: [:]) {
+                $0[$1[0].string] = $1
+            }
+        }
+        func index(_ files: ArraySlice<FileStamp>, _ known: [String: Row]) throws {
+            for f in files {
+                if !force, let old = known[f.name], old[1].integer == f.size, abs(old[2].double - f.mtime) < 0.000001 {
+                    continue
+                }
+                try upsert(f, metadata: Metadata(date: f.mtime), run: run)
+                if f.kind != .sidecar { try db.run("INSERT OR IGNORE INTO file_probe VALUES(?)", [.text(f.path)]) }
+            }
+            scanned += files.count
+        }
+        while true {
+            try check()
+            focus = try db.run("SELECT value FROM settings WHERE key='scanFocus'").first?[0].string
+            let queued = try db.run("SELECT path,priority FROM scan_queue ORDER BY priority DESC,rowid LIMIT 32")
+            if queued.isEmpty { break }
+            var small = [(DirectoryInventory, Int64)]()
+            var smallCount = 0
+            func flushSmall() throws {
+                guard !small.isEmpty else { return }
+                try check()
+                try db.transaction {
+                    for (inv, priority) in small {
+                        let known = try knownFiles(inv.path)
+                        try saveChildren(inv, priority)
+                        try index(inv.files[...], known)
+                        try finish(inv, known)
+                    }
+                    try db.run("UPDATE scan_job SET processed=?", [.int(Int64(scanned))])
+                }
+                for (inv, _) in small {
+                    progress(
+                        ScanProgress(
+                            scanned: scanned, folder: inv.path, finished: false, warnings: warnings,
+                            directoriesChanged: !inv.children.isEmpty))
+                }
+                small.removeAll(keepingCapacity: true)
+                smallCount = 0
+            }
+            var preempted = false
+            for row in queued {
+                try check()
+                let path = row[0].string
+                let priority = row[1].integer
+                let inv: DirectoryInventory
+                do { inv = try DirectoryInventory(root: root, path: path) } catch {
+                    try checkConnection()
+                    warnings += 1
+                    try db.transaction {
+                        try db.run("UPDATE scan_job SET failed=failed+1")
+                        try db.run("DELETE FROM scan_queue WHERE path=?", [.text(path)])
+                    }
+                    continue
+                }
+                if inv.files.count <= 128 {
+                    small.append((inv, priority))
+                    smallCount += inv.files.count
+                    if smallCount >= 256 || small.count >= 16 || path.isEmpty { try flushSmall() }
+                } else {
+                    try flushSmall()
+                    let known = try knownFiles(path)
+                    let cursor = try db.run("SELECT stamp,name FROM scan_cursor WHERE folder=?", [.text(path)]).first
+                    let after = cursor?[0].double == inv.stamp ? cursor?[1].string : nil
+                    var first =
+                        after.flatMap { name in
+                            inv.files.firstIndex { name.utf8.lexicographicallyPrecedes($0.name.utf8) }
+                                ?? inv.files.count
+                        } ?? 0
+                    if first == 0 {
+                        try db.transaction { try saveChildren(inv, priority) }
+                        if !inv.children.isEmpty {
+                            progress(
+                                ScanProgress(
+                                    scanned: scanned, folder: path, finished: false, warnings: warnings,
+                                    directoriesChanged: true))
+                        }
+                    }
+                    while first < inv.files.count {
+                        try check()
+                        let end = min(inv.files.count, first + (first == 0 ? 128 : 512))
+                        try db.transaction {
+                            try index(inv.files[first..<end], known)
+                            try db.run(
+                                "INSERT OR REPLACE INTO scan_cursor VALUES(?,?,?)",
+                                [.text(path), .real(inv.stamp), .text(inv.files[end - 1].name)])
+                            try db.run("UPDATE scan_job SET processed=?", [.int(Int64(scanned))])
+                        }
+                        first = end
+                        progress(ScanProgress(scanned: scanned, folder: path, finished: false, warnings: warnings))
+                        if first < inv.files.count,
+                            try !db.run("SELECT 1 FROM scan_queue WHERE priority>? LIMIT 1", [.int(priority)]).isEmpty
+                        {
+                            preempted = true
+                            break
+                        }
+                    }
+                    if preempted { break }
+                    try db.transaction { try finish(inv, known) }
+                }
+                if try !db.run("SELECT 1 FROM scan_queue WHERE priority>? LIMIT 1", [.int(priority)]).isEmpty { break }
+            }
+            try flushSmall()
+        }
+        try checkConnection()
+        try db.transaction {
+            if warnings == 0 && !shallow {
                 if scopes.isEmpty {
                     try db.run("UPDATE assets SET missing=1 WHERE seen<>? AND missing=0", [.text(run)])
                     try db.run("DELETE FROM folders WHERE seen<>?", [.text(run)])
@@ -242,15 +420,101 @@ extension Catalog {
             try db.run(
                 "UPDATE assets SET owner=(SELECT owner FROM known_parts WHERE id=assets.id) WHERE id IN (SELECT id FROM known_parts)"
             )
-            try db.run("DELETE FROM scan_job")
+            try db.script(
+                "DELETE FROM scan_job; DELETE FROM scan_cursor; DELETE FROM settings WHERE key IN ('shallowRun','scanFocus'); INSERT OR REPLACE INTO settings VALUES('inventoried','1');"
+            )
         }
-        progress(ScanProgress(scanned: scanned, folder: "", finished: true, warnings: failures))
+        progress(
+            ScanProgress(
+                scanned: scanned, folder: "", finished: !includeMetadata, warnings: warnings, directoriesChanged: true))
+        if includeMetadata {
+            try probeFiles(in: nil, cancelled: cancelled) { folder in
+                progress(
+                    ScanProgress(
+                        scanned: scanned, folder: folder, finished: false, warnings: warnings, readingMetadata: true))
+            }
+            progress(ScanProgress(scanned: scanned, folder: "", finished: true, warnings: warnings))
+        }
     }
-    private func prepare(_ batch: [FileStamp], force: Bool) throws -> [(FileStamp, Metadata?)] {
-        try batch.map { file in
-            let old = try db.run("SELECT size,mtime FROM assets WHERE path=?", [.text(file.path)]).first
-            let same = !force && old?[0].integer == file.size && old?[1].double == file.mtime
-            return (file, same ? nil : try coordinatedRead(file.url) { _ in autoreleasepool { Metadata(file) } })
+    private func scanLock() throws -> Int32 {
+        if transient { return -1 }
+        let url = management.appendingPathComponent("scan.lock")
+        try Disk.regular(url, managed: true)
+        let fd = Darwin.open(url.path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw CarryError("无法取得扫描锁。") }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            Darwin.close(fd)
+            throw CarryError("另一个 PhotoCarry 窗口或版本正在扫描这个图库。已有照片仍可浏览。")
+        }
+        return fd
+    }
+    public func finishMetadata(
+        in folder: String? = nil, cancelled: () -> Bool = { false }, progress: (String) -> Void = { _ in }
+    ) throws {
+        guard try !reader.run("SELECT 1 FROM sqlite_master WHERE name='file_probe'").isEmpty,
+            try !reader.run("SELECT 1 FROM file_probe LIMIT 1").isEmpty
+        else { return }
+        guard !readOnly || transient else { throw CarryError("请在可写图库中完成拍摄信息读取。") }
+        try checkConnection()
+        let fd = try scanLock()
+        defer { if fd >= 0 { Darwin.close(fd) } }
+        try probeFiles(in: folder, cancelled: cancelled, progress: progress)
+    }
+    private func probeFiles(in folder: String?, cancelled: () -> Bool, progress: (String) -> Void) throws {
+        guard try !db.run("SELECT 1 FROM sqlite_master WHERE name='file_probe'").isEmpty else { return }
+        let scope = folder ?? ""
+        _ = try Disk.components(scope)
+        let filter = scope.isEmpty ? "" : " AND q.path>=? AND q.path<?"
+        let bounds: [SQL] = scope.isEmpty ? [] : [.text(scope + "/"), .text(scope + "0")]
+        var last = ""
+        var changedFiles = 0
+        while true {
+            if cancelled() { throw CancellationError() }
+            let rows = try db.run(
+                "SELECT q.path,a.folder,a.size,a.mtime,a.missing FROM file_probe q LEFT JOIN assets a ON a.path=q.path WHERE q.path>?"
+                    + filter + " ORDER BY q.path LIMIT 32", [.text(last)] + bounds)
+            if rows.isEmpty {
+                if changedFiles > 0 { throw CarryError("有 " + String(changedFiles) + " 个原件在读取时变化或无法访问。刷新索引后可继续。") }
+                return
+            }
+            try checkConnection()
+            var results = [(Row, Metadata?)]()
+            for r in rows {
+                if cancelled() { throw CancellationError() }
+                last = r[0].string
+                if r[2] == .null || r[4].integer != 0 {
+                    results.append((r, nil))
+                    continue
+                }
+                guard let url = try? sourceURL(last), let st = try? Disk.node(url),
+                    let f = FileStamp(url: url, folder: r[1].string, stat: st), f.size == r[2].integer,
+                    abs(f.mtime - r[3].double) < 0.000001
+                else {
+                    changedFiles += 1
+                    continue
+                }
+                let m = try coordinatedRead(url) { coordinated in autoreleasepool { Metadata(f, reading: coordinated) }
+                }
+                results.append((r, m))
+            }
+            try db.transaction {
+                for (r, m) in results {
+                    if let m {
+                        try db.run(
+                            "UPDATE assets SET taken=?,lat=?,lon=?,live=? WHERE path=? AND size=? AND mtime=?",
+                            [.real(m.date), m.latitude, m.longitude, .text(m.live), r[0], r[2], r[3]])
+                        if !m.live.isEmpty {
+                            try db.run(
+                                """
+                                UPDATE assets SET owner=(SELECT CASE WHEN count(*)=1 THEN min(id) END FROM assets WHERE folder=? AND live=? AND kind='photo' AND missing=0)
+                                WHERE folder=? AND live=? AND kind='video' AND id NOT IN (SELECT id FROM known_parts)
+                                """, [r[1], .text(m.live), r[1], .text(m.live)])
+                        }
+                    }
+                    try db.run("DELETE FROM file_probe WHERE path=?", [r[0]])
+                }
+            }
+            progress(rows.last![1].string)
         }
     }
     func upsert(_ f: FileStamp, metadata: Metadata?, run: String) throws {
@@ -296,9 +560,8 @@ extension Catalog {
             """,
             [
                 .text(id ?? UUID().uuidString), .text(f.path), .text(f.folder), .text(f.name), .text(f.stem),
-                .text(f.kind.rawValue),
-                .int(f.size), .real(f.mtime), .text(f.inode), .text(run), .real(m.date), m.latitude, m.longitude,
-                .text(m.live),
+                .text(f.kind.rawValue), .int(f.size), .real(f.mtime), .text(f.inode), .text(run), .real(m.date),
+                m.latitude, m.longitude, .text(m.live),
             ])
     }
     static func sample(_ url: URL) throws -> String {
@@ -319,10 +582,10 @@ extension Catalog {
         try db.run(
             """
             UPDATE assets AS a SET owner=CASE
-            WHEN kind='video' AND live<>'' THEN (SELECT CASE WHEN count(*)=1 THEN min(id) END FROM assets b WHERE b.folder=a.folder AND b.live=a.live AND b.kind='photo' AND b.seen=?)
-            WHEN kind IN ('raw','sidecar') THEN coalesce((SELECT CASE WHEN count(*)=1 THEN min(id) END FROM assets b WHERE b.folder=a.folder AND b.stem=a.stem AND b.kind='photo' AND b.seen=?),
-            (SELECT CASE WHEN a.kind='sidecar' AND count(*)=1 THEN min(id) END FROM assets b WHERE b.folder=a.folder AND b.stem=a.stem AND b.kind='raw' AND b.seen=?))
-            ELSE NULL END WHERE folder=? AND seen=? AND (kind IN ('raw','sidecar') OR (kind='video' AND (live<>'' OR owner IS NOT NULL)))
+            WHEN kind='video' AND live<>'' THEN (SELECT CASE WHEN count(*)=1 THEN min(id) END FROM assets b WHERE b.folder=a.folder AND b.live=a.live AND b.kind='photo' AND b.missing=0 AND b.seen=?)
+            WHEN kind IN ('raw','sidecar') THEN coalesce((SELECT CASE WHEN count(*)=1 THEN min(id) END FROM assets b WHERE b.folder=a.folder AND b.stem=a.stem AND b.kind='photo' AND b.missing=0 AND b.seen=?),
+            (SELECT CASE WHEN a.kind='sidecar' AND count(*)=1 THEN min(id) END FROM assets b WHERE b.folder=a.folder AND b.stem=a.stem AND b.kind='raw' AND b.missing=0 AND b.seen=?))
+            ELSE NULL END WHERE folder=? AND seen=? AND missing=0 AND (kind IN ('raw','sidecar') OR (kind='video' AND (live<>'' OR owner IS NOT NULL)))
             """, [.text(run), .text(run), .text(run), .text(folder), .text(run)])
     }
 }

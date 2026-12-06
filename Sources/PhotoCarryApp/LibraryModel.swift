@@ -42,6 +42,10 @@ struct RecentLibrary: Codable, Identifiable {
     @Published var error: String?
     @Published var notice = ""
     @Published var scanning = false
+    @Published var loadingPage = false
+    @Published var countReady = false
+    @Published var readingMetadata = false
+    @Published var paused = false
     @Published var opening = false
     @Published var scanCount = 0
     @Published var revision = 0
@@ -58,8 +62,23 @@ struct RecentLibrary: Codable, Identifiable {
     private var scopeTask: Task<Void, Never>?
     private var openingToken = UUID()
     private var queryToken = UUID()
+    private var fetching = false
+    private var refreshAfterFetch = false
     private var scanToken = UUID()
-    private var repeatScan = false
+    private var queuedChanges = Set<String>()
+    private var rescanAll = false
+    private var savedLocations = [String: LocationPrefs]()
+    private var saveWriter: Task<Void, Never>?
+    private var locationKey: String { "scope." + (catalog?.info.libraryId.uuidString ?? "") }
+    private var pauseKey: String { "paused." + (catalog?.info.libraryId.uuidString ?? "") }
+    struct ScrollRequest: Equatable {
+        let id: String
+        let token = UUID()
+    }
+    @Published private(set) var scrollRequest: ScrollRequest?
+    private var displayedScope: Selection?
+    private var displayedOffset = -1
+    private var pendingAnchor: String?
     var topVisibleID: String?
     #if os(macOS)
         private var watcher: VolumeWatch?
@@ -67,7 +86,7 @@ struct RecentLibrary: Codable, Identifiable {
     var canEdit: Bool { catalog != nil && catalog?.readOnly == false && !migrating }
     var title: String { selection.folder.map { ($0 as NSString).lastPathComponent } ?? selection.shelf.title }
 
-    func open(_ url: URL) {
+    func open(_ url: URL, access: Catalog.Access = .openOrCreate) {
         guard !migrating else { return }
         close()
         let token = UUID()
@@ -75,7 +94,10 @@ struct RecentLibrary: Codable, Identifiable {
         opening = true
         Task {
             do {
-                let cat = try await offMain { try Catalog.openSelected(url) }
+                let (cat, work) = try await offMain {
+                    let cat = try Catalog.openSelected(url, access: access)
+                    return (cat, try cat.startupWork())
+                }
                 guard openingToken == token else { return }
                 catalog = cat
                 opening = false
@@ -84,9 +106,16 @@ struct RecentLibrary: Codable, Identifiable {
                         Task { @MainActor in if self?.catalog === cat { self?.changedOnDisk(folders: folders) } }
                     }
                 #endif
-                remember(url, cat: cat)
-                change(.all)
-                if !cat.readOnly || cat.transient { startScan() }
+                if access == .openOrCreate { Task { await remember(url, cat: cat) } }
+                guard catalog === cat else { return }
+                let stored = UserDefaults.standard.string(forKey: locationKey) ?? "all|"
+                let parts = stored.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+                change(
+                    Shelf(rawValue: String(parts[0])) ?? .all,
+                    folder: parts.count == 2 && !parts[1].isEmpty ? String(parts[1]) : nil)
+                paused = UserDefaults.standard.bool(forKey: pauseKey) && work != .none
+                if !paused, work != .none { startScan(metadataOnly: work == .metadata) }
+                if work == .none, !cat.readOnly { checkFolderOnReturn() }
             } catch {
                 if openingToken == token {
                     opening = false
@@ -95,13 +124,16 @@ struct RecentLibrary: Codable, Identifiable {
             }
         }
     }
-    private func remember(_ url: URL, cat: Catalog) {
+    private func remember(_ url: URL, cat: Catalog) async {
         #if os(macOS)
             let options: URL.BookmarkCreationOptions = [.withSecurityScope]
         #else
             let options: URL.BookmarkCreationOptions = [.minimalBookmark]
         #endif
-        guard let data = try? url.bookmarkData(options: options, includingResourceValuesForKeys: nil, relativeTo: nil)
+        guard
+            let data = try? await offMain({
+                try url.bookmarkData(options: options, includingResourceValuesForKeys: nil, relativeTo: nil)
+            }), catalog === cat
         else { return }
         recents.removeAll { $0.id == cat.info.libraryId }
         recents.insert(RecentLibrary(id: cat.info.libraryId, name: cat.info.libraryName, bookmark: data), at: 0)
@@ -159,39 +191,77 @@ struct RecentLibrary: Codable, Identifiable {
         scanning = false
         scanCount = 0
         notice = ""
-        repeatScan = false
+        queuedChanges.removeAll()
+        rescanAll = false
+        savedLocations.removeAll()
+        readingMetadata = false
+        paused = false
+        loadingPage = false
+        fetching = false
+        refreshAfterFetch = false
+        countReady = false
         mobileTab = 0
     }
     private func scopedReset() {
         topVisibleID = nil
+        scrollRequest = nil
+        pendingAnchor = nil
+        displayedScope = nil
         findText = ""
         reviewMode = false
         showInfo = false
     }
-    func changedOnDisk(folders: [String] = []) {
-        guard let cat = catalog, !migrating else { return }
+    func checkConnection(resume: Bool = false) {
+        guard let cat = catalog else { return }
         Task {
             do {
                 try await offMain { try cat.checkConnection() }
-                guard catalog === cat else { return }
-                if scanning {
-                    repeatScan = true
-                } else if !cat.readOnly || cat.transient {
-                    startScan(folders: folders)
-                } else {
-                    reload()
+                if resume, catalog === cat, !scanning, !paused {
+                    let work = try await offMain { try cat.startupWork() }
+                    guard catalog === cat else { return }
+                    if work != .none { startScan(metadataOnly: work == .metadata) } else { checkFolderOnReturn() }
                 }
             } catch {
                 guard catalog === cat else { return }
                 close()
-                self.error = "图库连接已中断。请重新接入硬盘，再从最近图库打开。"
+                self.error = "图库连接已中断。重新接入硬盘后，可以从最近图库继续。"
             }
         }
     }
-    func startScan(rebuild: Bool = false, folders: [String] = []) {
+    private func checkFolderOnReturn() {
+        guard let cat = catalog, !cat.readOnly, !scanning, !paused else { return }
+        let folder = selection.folder ?? ""
+        Task {
+            if let changed = try? await offMain({ try cat.folderChangedSinceScan(folder) }), changed, catalog === cat {
+                changedOnDisk(folders: [folder])
+            }
+        }
+    }
+    func changedOnDisk(folders: [String]?) {
+        guard let cat = catalog else { return }
+        if cat.readOnly && !cat.transient {
+            checkConnection()
+            return
+        }
+        if let folders { queuedChanges.formUnion(folders) } else { rescanAll = true }
+        runQueuedChanges()
+    }
+    private func runQueuedChanges() {
+        guard !scanning, !migrating, !paused, rescanAll || !queuedChanges.isEmpty else { return }
+        let paths = queuedChanges
+        queuedChanges.removeAll()
+        let full = rescanAll
+        rescanAll = false
+        startScan(folders: full ? [] : Array(paths), changedOnly: !full)
+    }
+    func startScan(rebuild: Bool = false, folders: [String] = [], metadataOnly: Bool = false, changedOnly: Bool = false)
+    {
         guard let cat = catalog, !scanning, !migrating, !cat.readOnly || cat.transient else { return }
-        scanTask?.cancel()
+        let resuming = paused && !rebuild && folders.isEmpty
+        paused = false
+        UserDefaults.standard.removeObject(forKey: pauseKey)
         scanning = true
+        readingMetadata = metadataOnly
         notice = ""
         scanCount = 0
         let token = UUID()
@@ -199,63 +269,128 @@ struct RecentLibrary: Codable, Identifiable {
         scanTask = Task {
             let worker = Task.detached(priority: .utility) {
                 var lastPaint = Date.distantPast
-                try cat.scan(rebuild: rebuild, folders: folders, cancelled: { Task.isCancelled }) { progress in
-                    guard progress.finished || Date().timeIntervalSince(lastPaint) > 0.65 else { return }
-                    lastPaint = Date()
+                var foldersChanged = false
+                var lastTree = Date.distantPast
+                var lastPhase = false
+                func publish(_ p: ScanProgress) {
+                    foldersChanged = foldersChanged || p.directoriesChanged
+                    let now = Date()
+                    let endOfInventory = p.folder.isEmpty && p.directoriesChanged && p.scanned > 0
+                    guard
+                        p.finished || endOfInventory || lastPhase != p.readingMetadata
+                            || now.timeIntervalSince(lastPaint) >= 1
+                    else { return }
+                    lastPaint = now
+                    lastPhase = p.readingMetadata
+                    let tree = p.finished || endOfInventory || (foldersChanged && now.timeIntervalSince(lastTree) >= 3)
+                    if tree {
+                        lastTree = now
+                        foldersChanged = false
+                    }
                     Task { @MainActor [weak self] in
                         guard let self, self.scanToken == token, self.catalog === cat else { return }
-                        self.scanCount = progress.scanned
-                        if progress.finished {
-                            self.notice = progress.warnings > 0 ? "\(progress.warnings) 个目录未完整读取，可重新刷新。" : "索引已更新"
+                        self.scanCount = p.scanned
+                        self.readingMetadata = p.readingMetadata
+                        if tree { self.revision += 1 }
+                        if p.finished {
+                            self.notice = p.warnings > 0 ? "有 " + String(p.warnings) + " 个目录未完整读取，可再次刷新" : "索引已更新"
                         }
-                        self.revision += 1
-                        if self.viewed == nil { self.reload() }
+                        if self.viewed == nil {
+                            if p.finished || endOfInventory {
+                                if self.fetching || self.loadingPage {
+                                    self.refreshAfterFetch = true
+                                } else {
+                                    self.reload()
+                                }
+                            } else if !self.fetching, !self.loadingPage, self.media.isEmpty,
+                                self.selection.shelf == .all, !p.readingMetadata
+                            {
+                                self.reload()
+                            }
+                        }
                     }
+                }
+                let metadata = metadataOnly || (resuming && (try? cat.startupWork()) == .metadata)
+                if metadata {
+                    try cat.finishMetadata(cancelled: { Task.isCancelled }) { folder in
+                        publish(
+                            ScanProgress(
+                                scanned: 0, folder: folder, finished: false, warnings: 0, readingMetadata: true))
+                    }
+                    publish(ScanProgress(scanned: 0, folder: "", finished: true, warnings: 0, readingMetadata: true))
+                } else {
+                    try cat.scan(
+                        rebuild: rebuild, folders: folders, changedOnly: changedOnly, cancelled: { Task.isCancelled },
+                        progress: publish)
                 }
             }
             do {
                 try await withTaskCancellationHandler(
                     operation: { try await worker.value }, onCancel: { worker.cancel() })
-            } catch is CancellationError { if scanToken == token { notice = "扫描已暂停，可继续刷新" } } catch {
-                if scanToken == token { self.error = error.localizedDescription }
+            } catch is CancellationError { if scanToken == token { notice = "已保存扫描进度" } } catch {
+                if scanToken == token {
+                    notice = error.localizedDescription
+                    checkConnection()
+                }
             }
             guard scanToken == token else { return }
             scanning = false
-            if repeatScan {
-                repeatScan = false
-                startScan()
-            }
+            readingMetadata = false
+            runQueuedChanges()
         }
     }
-    func pause() {
-        repeatScan = false
+    func pause(remember: Bool = true) {
+        guard scanning else { return }
+        if remember {
+            paused = true
+            UserDefaults.standard.set(true, forKey: pauseKey)
+        }
         scanTask?.cancel()
     }
     func change(_ shelf: Shelf, folder: String? = nil) {
-        if catalog != nil, !media.isEmpty { persist(now: true) }
+        if !media.isEmpty { persist(now: true) }
         scopeTask?.cancel()
         browseTask?.cancel()
         queryToken = UUID()
-        selection = Selection()
-        selection.shelf = shelf
-        selection.folder = folder
+        var next = Selection()
+        next.shelf = shelf
+        next.folder = folder
+        selection = next
         viewed = nil
         selectedID = nil
         offset = 0
+        media = []
+        total = 0
+        countReady = false
         scopedReset()
         guard let cat = catalog else { return }
-        let key = selection.key
+        loadingPage = true
+        let key = next.key
+        UserDefaults.standard.set(key, forKey: locationKey)
+        let cached = savedLocations[key]
         scopeTask = Task {
-            let prefs = (try? await offMain { try cat.preferences(key) }) ?? LocationPrefs()
+            let prefs: LocationPrefs
+            if let cached {
+                prefs = cached
+            } else {
+                prefs = (try? await offMain { try cat.preferences(key) }) ?? LocationPrefs()
+            }
             guard !Task.isCancelled, catalog === cat, selection.key == key else { return }
+            savedLocations[key] = prefs
             offset = prefs.offset
             selectedID = prefs.anchor
-            topVisibleID = prefs.firstVisible ?? prefs.anchor
+            pendingAnchor = prefs.firstVisible ?? prefs.anchor
+            topVisibleID = pendingAnchor
             selection.order = prefs.order
             density = prefs.density
-            if let folder { _ = try? await offMain { try cat.prioritize(folder: folder) } }
-            guard !Task.isCancelled, catalog === cat, selection.key == key else { return }
             reload()
+            if let folder {
+                if scanning {
+                    Task.detached(priority: .utility) { try? cat.prioritize(folder: folder) }
+                } else {
+                    checkFolderOnReturn()
+                }
+            }
         }
     }
     func search(_ text: String) {
@@ -263,6 +398,17 @@ struct RecentLibrary: Codable, Identifiable {
         selection.search = text
         offset = 0
         reload(delay: true)
+    }
+    private func display(_ page: [Asset], scope: Selection, offset: Int) {
+        if media != page { media = page }
+        guard let first = page.first, displayedScope != scope || displayedOffset != offset else { return }
+        displayedScope = scope
+        displayedOffset = offset
+        let id =
+            pendingAnchor.flatMap { anchor in page.contains(where: { $0.id == anchor }) ? anchor : nil } ?? first.id
+        pendingAnchor = nil
+        topVisibleID = id
+        scrollRequest = ScrollRequest(id: id)
     }
     func reload(delay: Bool = false, openFirst: Bool = false, openLast: Bool = false) {
         guard let cat = catalog else { return }
@@ -272,24 +418,47 @@ struct RecentLibrary: Codable, Identifiable {
         let s = selection
         let requested = offset
         let limit = pageSize
+        loadingPage = true
+        fetching = true
         browseTask = Task {
-            if delay { try? await Task.sleep(nanoseconds: 220_000_000) }
+            defer {
+                if queryToken == token {
+                    fetching = false
+                    if refreshAfterFetch {
+                        refreshAfterFetch = false
+                        reload()
+                    }
+                }
+            }
+            if delay { try? await Task.sleep(nanoseconds: 200_000_000) }
             guard !Task.isCancelled else { return }
             do {
-                let (count, page, adjusted, bytes) = try await offMain {
-                    let count = try cat.count(s)
-                    let off = min(max(0, requested), max(0, (count - 1) / limit) * limit)
-                    let bytes = s.shelf == .pending ? try cat.pendingTotals().bytes : 0
-                    return (count, try cat.page(s, offset: off, limit: limit), off, bytes)
+                var page = try await offMain { try cat.page(s, offset: requested, limit: limit) }
+                guard queryToken == token, catalog === cat else { return }
+                display(page, scope: s, offset: requested)
+                loadingPage = false
+                let (count, bytes) = try await offMain {
+                    (try cat.count(s), s.shelf == .pending ? try cat.pendingTotals().bytes : 0)
                 }
-                guard !Task.isCancelled, queryToken == token, catalog === cat else { return }
+                guard queryToken == token, catalog === cat else { return }
+                if page.isEmpty && requested > 0 {
+                    let off = max(0, (count - 1) / limit) * limit
+                    page = try await offMain { try cat.page(s, offset: off, limit: limit) }
+                    guard queryToken == token else { return }
+                    offset = off
+                    display(page, scope: s, offset: off)
+                }
                 total = count
-                media = page
-                offset = adjusted
+                countReady = true
                 pendingBytes = bytes
-                if openFirst, let a = page.first { view(a) }
-                if openLast, let a = page.last { view(a) }
-            } catch is CancellationError {} catch { if queryToken == token { self.error = error.localizedDescription } }
+                if openFirst, let item = page.first { view(item) }
+                if openLast, let item = page.last { view(item) }
+            } catch is CancellationError {} catch {
+                if queryToken == token {
+                    loadingPage = false
+                    self.error = error.localizedDescription
+                }
+            }
         }
     }
     func go(_ direction: Int, opening: Bool = false) {
@@ -322,6 +491,8 @@ struct RecentLibrary: Codable, Identifiable {
         let previous = reviewTask
         browseTask?.cancel()
         queryToken = UUID()
+        fetching = false
+        loadingPage = false
         let next = media.indices.contains(i + 1) ? media[i + 1] : nil
         let leaves =
             (selection.shelf == .pending && item.review != "pending")
@@ -381,7 +552,6 @@ struct RecentLibrary: Codable, Identifiable {
     }
     func persist(now: Bool = false) {
         guard let cat = catalog, !cat.readOnly else { return }
-        saveTask?.cancel()
         var p = LocationPrefs()
         p.offset = offset
         p.anchor = selectedID
@@ -390,20 +560,33 @@ struct RecentLibrary: Codable, Identifiable {
         p.order = selection.order
         let key = selection.key
         let value = p
+        saveTask?.cancel()
+        if savedLocations[key] == value { return }
+        func enqueue() {
+            savedLocations[key] = value
+            let prior = saveWriter
+            saveWriter = Task.detached(priority: .utility) {
+                await prior?.value
+                try? cat.save(value, scope: key)
+            }
+        }
         if now {
-            Task.detached(priority: .utility) { try? cat.save(value, scope: key) }
+            enqueue()
             return
         }
         saveTask = Task {
-            try? await Task.sleep(nanoseconds: 250_000_000)
-            guard !Task.isCancelled else { return }
-            _ = try? await offMain { try cat.save(value, scope: key) }
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled, catalog === cat, selection.key == key else { return }
+            enqueue()
         }
     }
-    func writeAction(_ body: @escaping (Catalog) throws -> String) {
+    func writeAction(afterScan: Bool = false, _ body: @escaping (Catalog) throws -> String) {
         guard let cat = catalog, canEdit else { return }
         let prior = reviewTask
+        let index = afterScan ? scanTask : nil
+        if afterScan && scanning { notice = "扫描完成后将导出清单" }
         Task {
+            await index?.value
             await prior?.value
             do {
                 let result = try await offMain { try body(cat) }
@@ -416,7 +599,8 @@ struct RecentLibrary: Codable, Identifiable {
     }
     func migrate(_ job: @escaping (Catalog, @escaping (Int) -> Void) async throws -> TransferReport) {
         guard let cat = catalog, canEdit else { return }
-        pause()
+        let wasScanning = scanning
+        pause(remember: false)
         migrating = true
         migrationText = "准备迁移…"
         report = nil
@@ -435,7 +619,9 @@ struct RecentLibrary: Codable, Identifiable {
                 self.error = error.localizedDescription
             }
             migrating = false
-            startScan()
+            if wasScanning { checkConnection(resume: true) }
+            runQueuedChanges()
+            reload()
         }
     }
     func stopTransfer() { transferTask?.cancel() }

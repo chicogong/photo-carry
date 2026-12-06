@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 project_dir="$(cd "$(dirname "$0")/.." && pwd)"
-fixture_dir="$(mktemp -d "${TMPDIR:-/tmp}/photocarry-ui.XXXXXX")"
+fixture_dir="$(mktemp -d "${PHOTOCARRY_UI_TEST_PARENT:-${TMPDIR:-/tmp}}/photocarry-ui.XXXXXX")"
 trap 'rm -rf "$fixture_dir"' EXIT
 app="$fixture_dir/PhotoCarrySmoke.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$fixture_dir/screens"

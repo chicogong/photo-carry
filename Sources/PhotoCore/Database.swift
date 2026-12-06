@@ -36,6 +36,44 @@ final class Database: @unchecked Sendable {
     private var statements = [String: OpaquePointer]()
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
+    private struct PageKey: Hashable {
+        let selection: Selection
+        let offset, limit: Int
+    }
+    private var pages = [PageKey: [Asset]]()
+    private var counts = [Selection: Int]()
+    private var version: (Int64, Int64) = (-1, -1)
+
+    // data_version changes on another connection's commit. total_changes covers in-memory catalogs.
+    private func validateCache() throws {
+        let current = (try run("PRAGMA data_version")[0][0].integer, sqlite3_total_changes64(handle))
+        if version != current {
+            pages.removeAll(keepingCapacity: true)
+            counts.removeAll(keepingCapacity: true)
+            version = current
+        }
+    }
+    func cachedPage(_ s: Selection, offset: Int, limit: Int, fetch: () throws -> [Asset]) throws -> [Asset] {
+        lock.lock()
+        defer { lock.unlock() }
+        try validateCache()
+        let key = PageKey(selection: s, offset: offset, limit: limit)
+        if let hit = pages[key] { return hit }
+        let result = try fetch()
+        if pages.count >= 16, let first = pages.keys.first { pages.removeValue(forKey: first) }
+        pages[key] = result
+        return result
+    }
+    func cachedCount(_ s: Selection, fetch: () throws -> Int) throws -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        try validateCache()
+        if let hit = counts[s] { return hit }
+        let result = try fetch()
+        if counts.count >= 64 { counts.removeAll(keepingCapacity: true) }
+        counts[s] = result
+        return result
+    }
     init(_ path: String, readOnly: Bool = false) throws {
         let mode = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
         // SQLite NOFOLLOW also checks ancestors. Darwin exposes /private/var via the system /var alias.
@@ -59,15 +97,16 @@ final class Database: @unchecked Sendable {
         sqlite3_close_v2(handle)
     }
     private func failure() -> CarryError {
-        CarryError(handle.map { String(cString: sqlite3_errmsg($0)) } ?? "无法打开索引。")
+        guard let handle else { return CarryError("无法打开索引。") }
+        let code = sqlite3_extended_errcode(handle)
+        return CarryError(String(cString: sqlite3_errmsg(handle)) + " (SQLite " + String(code) + ")")
     }
     func script(_ sql: String) throws {
         lock.lock()
         defer { lock.unlock() }
         guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else { throw failure() }
     }
-    @discardableResult
-    func run(_ sql: String, _ args: [SQL] = []) throws -> [Row] {
+    @discardableResult func run(_ sql: String, _ args: [SQL] = []) throws -> [Row] {
         lock.lock()
         defer { lock.unlock() }
         let statement: OpaquePointer

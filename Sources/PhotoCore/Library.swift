@@ -83,6 +83,8 @@ public final class Catalog: @unchecked Sendable {
     public let readOnly: Bool
     public let transient: Bool
     let db: Database
+    let statistics: Database
+    let reader: Database
     let management: URL
     private let scopedURL: URL
     private let scoped: Bool
@@ -108,9 +110,7 @@ public final class Catalog: @unchecked Sendable {
             try Disk.regular(marker, managed: true)
             guard let data = try? Data(contentsOf: marker),
                 let found = try? JSONDecoder().decode(LibraryInfo.self, from: data), found.schemaVersion == 1
-            else {
-                throw CarryError("已有 .photocarry 目录无法识别。请选择正确的图库根目录。")
-            }
+            else { throw CarryError("已有 .photocarry 目录无法识别。请选择正确的图库根目录。") }
             info = found
             for file in ["catalog.sqlite", "catalog.sqlite-journal", "catalog.sqlite-wal", "catalog.sqlite-shm"] {
                 try Disk.regular(management.appendingPathComponent(file), managed: true)
@@ -129,9 +129,7 @@ public final class Catalog: @unchecked Sendable {
             }
             let markerID = try db.run("SELECT value FROM settings WHERE key='libraryId'").first?.first?.string
             guard markerID == found.libraryId.uuidString, try db.run("PRAGMA user_version").first?.first?.integer == 1
-            else {
-                throw CarryError("索引与图库标识或版本不符。")
-            }
+            else { throw CarryError("索引与图库标识或版本不符。") }
         } else {
             guard access == .openOrCreate else { throw CarryError("此目录尚未建立 PhotoCarry 索引。") }
             info = LibraryInfo(schemaVersion: 1, libraryId: UUID(), libraryName: root.lastPathComponent)
@@ -149,6 +147,28 @@ public final class Catalog: @unchecked Sendable {
             if transient { try Self.initialize(db, info: info) }
         }
         if !readOnly || transient { try db.script("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;") }
+        if !readOnly || transient {
+            let tables = try db.run(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('file_probe','folder_stamp','scan_cursor')"
+            )[0][0].integer
+            if tables != 3 {
+                let writer = db
+                try writer.transaction {
+                    try writer.script(
+                        """
+                        CREATE TABLE IF NOT EXISTS file_probe(path TEXT PRIMARY KEY);
+                        CREATE TABLE IF NOT EXISTS folder_stamp(path TEXT PRIMARY KEY,stamp REAL NOT NULL);
+                        CREATE TABLE IF NOT EXISTS scan_cursor(folder TEXT PRIMARY KEY,stamp REAL NOT NULL,name TEXT NOT NULL);
+                        """)
+                }
+            }
+        }
+        reader = (readOnly || transient) ? db : try Database(dbURL.path)
+        statistics = transient ? db : try Database(dbURL.path, readOnly: readOnly)
+        if !transient {
+            try reader.script("PRAGMA query_only=ON")
+            try statistics.script("PRAGMA query_only=ON")
+        }
         completed = true
     }
     deinit { if scoped { scopedURL.stopAccessingSecurityScopedResource() } }
@@ -158,28 +178,26 @@ public final class Catalog: @unchecked Sendable {
             try db.run("INSERT INTO settings VALUES('libraryId',?)", [.text(info.libraryId.uuidString)])
         }
     }
-    public static func openSelected(_ url: URL) throws -> Catalog {
+    public static func openSelected(_ url: URL, access: Access = .openOrCreate) throws -> Catalog {
         #if os(iOS)
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             var outcome: Result<Catalog, Error>?
             var providerError: NSError?
-            if FileManager.default.isWritableFile(atPath: url.path) {
+            if access == .openOrCreate, FileManager.default.isWritableFile(atPath: url.path) {
                 NSFileCoordinator().coordinate(writingItemAt: url, options: .forMerging, error: &providerError) {
-                    coordinated in
-                    outcome = Result { try Catalog(root: coordinated) }
+                    coordinated in outcome = Result { try Catalog(root: coordinated, access: access) }
                 }
             } else {
                 NSFileCoordinator().coordinate(readingItemAt: url, options: .withoutChanges, error: &providerError) {
-                    coordinated in
-                    outcome = Result { try Catalog(root: coordinated) }
+                    coordinated in outcome = Result { try Catalog(root: coordinated, access: access) }
                 }
             }
             if let providerError { throw providerError }
             guard let outcome else { throw CarryError("文件提供方未返回可用目录。") }
             return try outcome.get()
         #else
-            return try Catalog(root: url)
+            return try Catalog(root: url, access: access)
         #endif
     }
     public func checkConnection() throws {
@@ -190,9 +208,7 @@ public final class Catalog: @unchecked Sendable {
         try Disk.regular(file, managed: true)
         guard let found = try? JSONDecoder().decode(LibraryInfo.self, from: Data(contentsOf: file)),
             found.libraryId == info.libraryId
-        else {
-            throw CarryError("图库已断开或硬盘已更换。请重新连接并打开图库。")
-        }
+        else { throw CarryError("图库已断开或硬盘已更换。请重新连接并打开图库。") }
     }
     func requireWrite() throws {
         guard !readOnly else { throw CarryError("该图库以只读方式打开。") }

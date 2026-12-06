@@ -67,6 +67,7 @@ extension Catalog {
     /// A temporary file in the private exports directory is published only after all JSON is written.
     public func exportManifest(pendingOnly: Bool = false) throws -> URL {
         try requireWrite()
+        try finishMetadata()
         let dir = try managedDir("exports")
         let name = pendingOnly ? "pending.json" : "manifest.json"
         let final = dir.appendingPathComponent(name)

@@ -356,6 +356,10 @@ public enum PhotoTransfer {
         _ = try Disk.components(folder)
         _ = try Disk.components(target)
         guard !target.isEmpty else { throw CarryError("需要目标文件夹名。") }
+        if try cat.startupWork() == .inventory {
+            try cat.scan(includeMetadata: false, cancelled: { Task.isCancelled })
+        }
+        try cat.finishMetadata(in: folder, cancelled: { Task.isCancelled })
         var report = TransferReport()
         var cache = [String: PHAssetCollection]()
         defer { if !report.finished { _ = try? cat.report(report) } }
@@ -519,7 +523,7 @@ public enum PhotoTransfer {
                     if r === primary { throw CarryError("原件格式尚不能索引：\(path)") }
                     continue
                 }
-                var metadata = Metadata(f)
+                var metadata = Metadata(f, reading: url)
                 metadata.date = source.creationDate?.timeIntervalSince1970 ?? metadata.date
                 if let loc = source.location {
                     metadata.latitude = .real(loc.coordinate.latitude)

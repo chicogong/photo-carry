@@ -143,7 +143,7 @@ struct Viewer: View {
             player?.pause()
             player?.replaceCurrentItem(with: nil)
             player = nil
-            photo = nil
+            photo = Thumbnails.shared.cached(item, in: catalog)
             source = nil
             prefetch?.cancel()
             failed = false
@@ -161,14 +161,18 @@ struct Viewer: View {
             } else {
                 let image = await Thumbnails.shared.image(item, in: catalog, pixels: 3200)
                 guard !Task.isCancelled, model.viewed?.id == id else { return }
-                photo = image
-                failed = (image == nil)
+                if let image { photo = image }
+                failed = photo == nil
             }
             if let rs = try? await offMain({ try catalog.resources(for: id) }), !Task.isCancelled { companions = rs }
             if let idx = model.media.firstIndex(where: { $0.id == id }), model.media.indices.contains(idx + 1) {
                 let next = model.media[idx + 1]
                 if !next.isVideo {
-                    prefetch = Task { _ = await Thumbnails.shared.image(next, in: catalog, pixels: 3200) }
+                    prefetch = Task {
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        guard !Task.isCancelled else { return }
+                        _ = await Thumbnails.shared.image(next, in: catalog, pixels: 3200)
+                    }
                 }
             }
         }

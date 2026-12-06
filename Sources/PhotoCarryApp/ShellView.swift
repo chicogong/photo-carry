@@ -40,40 +40,39 @@ struct ShellView: View {
                 #endif
             }
             if let item = model.viewed, let cat = model.catalog {
-                Viewer(model: model, item: item, catalog: cat).transition(.opacity).zIndex(2)
+                Viewer(model: model, item: item, catalog: cat).transition(.identity).zIndex(2)
             }
-        }
-        .tint(accent)
+        }.tint(accent)
         #if os(macOS)
-            .frame(minWidth: 740, minHeight: 490)
-            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in
-                model.changedOnDisk()
-            }
-        #else
-            .onChange(of: phase) { _, p in
-                if p == .active { model.changedOnDisk() }
-                if p == .background {
-                    model.pause()
-                    model.persist(now: true)
+            .frame(minWidth: 740, minHeight: 490).onReceive(
+                NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)
+            ) { _ in model.checkConnection() }
+            #else
+                .onChange(of: phase) { _, p in
+                    if p == .active { model.checkConnection(resume: true) }
+                    if p == .background {
+                        model.pause(remember: false)
+                        model.persist(now: true)
+                    }
                 }
+            #endif
+        .onOpenURL { url in if url.isFileURL { model.open(url) } }.fileImporter(
+                isPresented: $model.openPicker, allowedContentTypes: [.folder]
+            ) { result in
+                switch result {
+                case .success(let url): model.open(url)
+                case .failure(let error):
+                    if (error as NSError).code != NSUserCancelledError { model.error = error.localizedDescription }
+                }
+            }.sheet(isPresented: $model.transferSheet) {
+                TransferView(model: model).interactiveDismissDisabled(model.migrating)
+            }.alert(
+                "PhotoCarry", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })
+            ) {
+                Button("好", role: .cancel) { model.error = nil }
+            } message: {
+                Text(model.error ?? "")
             }
-        #endif
-        .onOpenURL { url in if url.isFileURL { model.open(url) } }
-        .fileImporter(isPresented: $model.openPicker, allowedContentTypes: [.folder]) { result in
-            switch result {
-            case .success(let url): model.open(url)
-            case .failure(let error):
-                if (error as NSError).code != NSUserCancelledError { model.error = error.localizedDescription }
-            }
-        }
-        .sheet(isPresented: $model.transferSheet) {
-            TransferView(model: model).interactiveDismissDisabled(model.migrating)
-        }
-        .alert("PhotoCarry", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
-            Button("好", role: .cancel) { model.error = nil }
-        } message: {
-            Text(model.error ?? "")
-        }
     }
 }
 struct BundledPhoto: View {
@@ -128,18 +127,16 @@ struct WelcomeView: View {
                                         Text(recent.name)
                                         Spacer()
                                         Image(systemName: "chevron.right").font(.caption)
-                                    }
-                                    .padding(.vertical, 8)
+                                    }.padding(.vertical, 8)
                                 }.buttonStyle(.plain)
                                 Divider()
                             }
                         }.frame(maxWidth: 460, alignment: .leading)
                     }
-                }
-                .padding(.horizontal, narrow ? 26 : 52).padding(.vertical, narrow ? 30 : 42)
-                .frame(maxWidth: 1080, alignment: .leading).frame(maxWidth: .infinity)
-            }
-            .background(
+                }.padding(.horizontal, narrow ? 26 : 52).padding(.vertical, narrow ? 30 : 42).frame(
+                    maxWidth: 1080, alignment: .leading
+                ).frame(maxWidth: .infinity)
+            }.background(
                 scheme == .dark
                     ? Color(red: 0.10, green: 0.12, blue: 0.12) : Color(red: 0.969, green: 0.965, blue: 0.949))
         }
@@ -147,9 +144,8 @@ struct WelcomeView: View {
     var introduction: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("随身硬盘相册").font(.system(size: 40, weight: .semibold)).tracking(-1.6).foregroundStyle(titleColor)
-            Text("打开一个硬盘或文件夹，即可浏览里面的照片和视频。收藏和整理进度会随硬盘一起保存。")
-                .font(.body).foregroundStyle(.secondary).lineSpacing(5).fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 370, alignment: .leading)
+            Text("打开一个硬盘或文件夹，即可浏览里面的照片和视频。收藏和整理进度会随硬盘一起保存。").font(.body).foregroundStyle(.secondary).lineSpacing(5)
+                .fixedSize(horizontal: false, vertical: true).frame(maxWidth: 370, alignment: .leading)
             HStack(spacing: 15) {
                 Button {
                     model.openPicker = true
@@ -176,48 +172,55 @@ struct WelcomeView: View {
     func printCard(_ path: String, w: CGFloat, h: CGFloat) -> some View {
         BundledPhoto(path: path).frame(width: w, height: h).clipped().padding(6).padding(.bottom, 9).background(
             Color.white
-        )
-        .shadow(color: .black.opacity(0.20), radius: 9, x: 0, y: 5)
+        ).shadow(color: .black.opacity(0.20), radius: 9, x: 0, y: 5)
     }
 }
 
 struct SidePanel: View {
     @ObservedObject var model: LibraryModel
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 9) {
-                    Image(systemName: "externaldrive.fill").font(.title3).foregroundStyle(.tint)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(model.catalog?.info.libraryName ?? "").font(.headline).lineLimit(2)
-                        Text(model.catalog?.readOnly == true ? "只读图库" : "便携图库").font(.caption).foregroundStyle(
-                            .secondary)
-                    }
-                }.padding(.vertical, 14)
-                ForEach(Shelf.allCases, id: \.self) { shelf in
-                    Button {
-                        model.change(shelf)
-                        model.mobileTab = 0
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: shelf.symbol).foregroundStyle(accent).frame(width: 20)
-                            Text(shelf.title)
-                            Spacer()
-                        }
-                        .padding(.vertical, 7).padding(.horizontal, 8).contentShape(Rectangle())
-                    }.buttonStyle(.plain)
-                        .background(
-                            model.selection.shelf == shelf && model.selection.folder == nil
-                                ? accent.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 7))
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 9) {
+                Image(systemName: "externaldrive.fill").font(.title3).foregroundStyle(.tint)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(model.catalog?.info.libraryName ?? "").font(.headline).lineLimit(2)
+                    Text(model.catalog?.readOnly == true ? "只读图库" : "便携图库").font(.caption).foregroundStyle(.secondary)
                 }
-                Divider().padding(.vertical, 10)
-                Text("文件夹").font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.bottom, 4)
+            }.padding(.horizontal, 16).padding(.vertical, 14)
+            Divider()
+            #if os(macOS)
                 if let cat = model.catalog {
-                    FolderList(model: model, cat: cat, parent: "", depth: 0).id(cat.info.libraryId)
+                    FolderOutline(model: model, catalog: cat, revision: model.revision, selection: model.selection).id(
+                        cat.info.libraryId
+                    ).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-            }.padding(13)
-        }
-        .safeAreaInset(edge: .bottom) {
+            #else
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(Shelf.allCases, id: \.self) { shelf in
+                            Button {
+                                model.change(shelf)
+                                model.mobileTab = 0
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: shelf.symbol).foregroundStyle(accent).frame(width: 20)
+                                    Text(shelf.title)
+                                    Spacer()
+                                }.padding(.vertical, 7).padding(.horizontal, 8).contentShape(Rectangle())
+                            }.buttonStyle(.plain).background(
+                                model.selection.shelf == shelf && model.selection.folder == nil
+                                    ? accent.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                        }
+                        Divider().padding(.vertical, 10)
+                        Text("文件夹").font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.bottom, 4)
+                        if let cat = model.catalog {
+                            FolderList(model: model, cat: cat, parent: "", depth: 0).id(cat.info.libraryId)
+                        }
+                    }.padding(10)
+                }
+            #endif
+            Divider()
+
             Menu {
                 Button("打开其他图库…") { model.openPicker = true }
                 ForEach(model.recents.filter { $0.id != model.catalog?.info.libraryId }) { r in
@@ -231,52 +234,55 @@ struct SidePanel: View {
         }
     }
 }
-struct FolderList: View {
-    @ObservedObject var model: LibraryModel
-    let cat: Catalog
-    let parent: String
-    let depth: Int
-    @ViewState private var paths = [String]()
-    @ViewState private var expanded = Set<String>()
-    @ViewState private var cap = 60
-    var body: some View {
-        LazyVStack(alignment: .leading, spacing: 2) {
-            ForEach(paths.prefix(cap), id: \.self) { path in
-                HStack(spacing: 4) {
-                    Button {
-                        if expanded.contains(path) { expanded.remove(path) } else { expanded.insert(path) }
-                    } label: {
-                        Image(systemName: expanded.contains(path) ? "chevron.down" : "chevron.right").font(.caption2)
-                            .frame(width: 18, height: 26)
-                    }.accessibilityLabel("展开或收起").buttonStyle(.plain)
-                    Button {
-                        model.change(.all, folder: path)
-                        model.mobileTab = 0
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "folder").foregroundStyle(.secondary)
-                            Text((path as NSString).lastPathComponent).lineLimit(1)
-                            Spacer(minLength: 0)
-                        }.contentShape(Rectangle())
-                    }.buttonStyle(.plain)
-                }.background(
-                    model.selection.folder == path ? accent.opacity(0.13) : .clear,
-                    in: RoundedRectangle(cornerRadius: 4))
-                if expanded.contains(path) {
-                    FolderList(model: model, cat: cat, parent: path, depth: depth + 1).padding(.leading, 9)
+#if !os(macOS)
+    struct FolderList: View {
+        @ObservedObject var model: LibraryModel
+        let cat: Catalog
+        let parent: String
+        let depth: Int
+        @ViewState private var paths = [String]()
+        @ViewState private var expanded = Set<String>()
+        @ViewState private var cap = 60
+        var body: some View {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(paths.prefix(cap), id: \.self) { path in
+                    HStack(spacing: 4) {
+                        Button {
+                            if expanded.contains(path) { expanded.remove(path) } else { expanded.insert(path) }
+                        } label: {
+                            Image(systemName: expanded.contains(path) ? "chevron.down" : "chevron.right").font(
+                                .caption2
+                            ).frame(width: 44, height: 44).contentShape(Rectangle())
+                        }.accessibilityLabel("展开或收起").buttonStyle(.plain)
+                        Button {
+                            model.change(.all, folder: path)
+                            model.mobileTab = 0
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "folder").foregroundStyle(.secondary)
+                                Text((path as NSString).lastPathComponent).lineLimit(1)
+                                Spacer(minLength: 0)
+                            }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }.background(
+                        model.selection.folder == path ? accent.opacity(0.13) : .clear,
+                        in: RoundedRectangle(cornerRadius: 4))
+                    if expanded.contains(path) {
+                        FolderList(model: model, cat: cat, parent: path, depth: depth + 1).padding(.leading, 9)
+                    }
                 }
-            }
-            if paths.count > cap { Button("更多文件夹") { cap += 60 }.buttonStyle(.borderless) }
-            if paths.isEmpty && depth > 0 { Text("无子目录").font(.caption).foregroundStyle(.tertiary) }
-        }
-        .task(id: "\(model.revision)-\(cap)") {
-            let limit = cap + 1
-            if let list = try? await offMain({ try cat.childFolders(of: parent, limit: limit) }), !Task.isCancelled {
-                paths = list
+                if paths.count > cap { Button("更多文件夹") { cap += 60 }.buttonStyle(.borderless) }
+                if paths.isEmpty && depth > 0 { Text("无子目录").font(.caption).foregroundStyle(.tertiary) }
+            }.task(id: "\(model.revision)-\(cap)") {
+                let limit = cap + 1
+                if let list = try? await offMain({ try cat.childFolders(of: parent, limit: limit) }), !Task.isCancelled
+                {
+                    paths = list
+                }
             }
         }
     }
-}
+#endif
 struct ReviewPanel: View {
     @ObservedObject var model: LibraryModel
     var body: some View {
@@ -287,8 +293,7 @@ struct ReviewPanel: View {
                 if let a = model.media.first(where: { $0.id == model.selectedID }) ?? model.media.first {
                     model.view(a)
                 }
-            }
-            .disabled(model.media.isEmpty)
+            }.disabled(model.media.isEmpty)
             ForEach([Shelf.pending, .kept, .favorites], id: \.self) { s in
                 Button {
                     model.change(s)

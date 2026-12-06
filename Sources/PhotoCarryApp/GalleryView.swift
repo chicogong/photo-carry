@@ -3,24 +3,34 @@ import SwiftUI
 #if canImport(PhotoCore)
     import PhotoCore
 #endif
+#if !os(macOS)
+    private struct GridPositions: PreferenceKey {
+        static let defaultValue = [String: CGFloat]()
+        static func reduce(value: inout [String: CGFloat], nextValue: () -> [String: CGFloat]) {
+            value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+        }
+    }
+#endif
 struct GalleryView: View {
     @ObservedObject var model: LibraryModel
-    @ViewState private var months = [String]()
+    @ViewState private var showTimeline = false
+    @ViewState private var months: [String]?
     @ViewState private var restorePrompt = false
-    @FocusState private var inGrid: Bool
-    @ViewState private var scrollAnchor: String?
-    @ViewState private var baseDensity: Double?
+    #if !os(macOS)
+        @ViewState private var baseDensity: Double?
+    #endif
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(model.title).font(.system(size: 29, weight: .semibold)).lineLimit(1)
                     Text(
-                        model.selection.shelf == .pending
-                            ? "\(model.total) 项 · \(ByteCountFormatter.string(fromByteCount:model.pendingBytes,countStyle:.file)) · 原件保存在原位"
-                            : "\(model.total.formatted()) 个项目"
-                    )
-                    .font(.subheadline).foregroundStyle(.secondary)
+                        !model.countReady
+                            ? "正在统计…"
+                            : model.selection.shelf == .pending
+                                ? "\(model.total) 项 · \(ByteCountFormatter.string(fromByteCount:model.pendingBytes,countStyle:.file)) · 原件保存在原位"
+                                : "\(model.total.formatted()) 个项目"
+                    ).font(.subheadline).foregroundStyle(.secondary)
                 }
                 Spacer()
                 options
@@ -38,22 +48,29 @@ struct GalleryView: View {
                     }.buttonStyle(.plain)
                 }
                 Divider().frame(height: 15)
-                Menu {
-                    Button("所有月份") {
-                        model.selection.month = ""
-                        model.offset = 0
-                        model.reload()
-                    }
-                    ForEach(months, id: \.self) { month in
-                        Button(month) {
-                            model.selection.month = month
-                            model.offset = 0
-                            model.reload()
-                        }
-                    }
+                Button {
+                    showTimeline.toggle()
                 } label: {
                     Label(model.selection.month.isEmpty ? "时间线" : model.selection.month, systemImage: "calendar")
-                }.fixedSize()
+                }.buttonStyle(.borderless).fixedSize().popover(isPresented: $showTimeline) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Button("所有月份") { chooseMonth("") }
+                            if let months {
+                                ForEach(months, id: \.self) { month in Button(month) { chooseMonth(month) } }
+                            } else {
+                                ProgressView().controlSize(.small)
+                            }
+                        }.buttonStyle(.borderless).padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                    }.frame(width: 150, height: 220).task {
+                        months = nil
+                        guard let cat = model.catalog else { return }
+                        let scope = model.selection
+                        if let result = try? await offMain({ try cat.months(scope) }), !Task.isCancelled {
+                            months = result
+                        }
+                    }
+                }
             }.padding(.horizontal, 10).padding(.vertical, 7).background(
                 .quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 9)
             ).padding(.horizontal, 18).padding(.bottom, 10)
@@ -61,109 +78,87 @@ struct GalleryView: View {
                 HStack {
                     Button("恢复全部标记") { restorePrompt = true }.disabled(model.total == 0 || !model.canEdit)
                     Button("导出待处理清单") {
-                        model.writeAction { cat in
+                        model.writeAction(afterScan: true) { cat in
                             "已保存 " + (try cat.exportManifest(pendingOnly: true)).lastPathComponent
                         }
                     }.disabled(!model.canEdit)
                 }.font(.caption).padding(.horizontal, 18).padding(.bottom, 8)
             }
-            if model.media.isEmpty {
-                if model.scanning {
-                    ProgressView("正在读取媒体…").frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ContentUnavailableView(
-                        model.findText.isEmpty ? "这里还没有媒体" : "未找到匹配的媒体", systemImage: model.selection.shelf.symbol,
-                        description: Text(
-                            model.selection.shelf == .pending ? "整理时按 D 或上滑，标记的项目会出现在这里。" : "可切换文件夹、调整筛选或刷新索引。"))
-                }
-            } else {
+            #if os(macOS)
                 GeometryReader { geometry in
-                    ScrollViewReader { reader in
-                        ScrollView {
-                            LazyVGrid(
-                                columns: [GridItem(.adaptive(minimum: CGFloat(model.density)), spacing: 5)], spacing: 5
-                            ) {
-                                ForEach(model.media) { item in
-                                    if let cat = model.catalog {
-                                        Button {
-                                            model.view(item)
-                                        } label: {
-                                            ThumbnailCell(item: item, cat: cat, selected: item.id == model.selectedID)
-                                        }
-                                        .buttonStyle(.plain).id(item.id).accessibilityLabel(item.name)
-                                    }
-                                }
-                            }.scrollTargetLayout().padding(.horizontal, 12)
+                    ZStack {
+                        if let cat = model.catalog {
+                            MacGallery(model: model, catalog: cat, width: geometry.size.width).id(cat.info.libraryId)
                         }
-                        .scrollPosition(id: $scrollAnchor, anchor: .top)
-                        .onChange(of: scrollAnchor) { _, id in
-                            if let id, model.viewed == nil {
-                                model.topVisibleID = id
-                                model.persist()
-                            }
-                        }
-                        .onChange(of: model.offset) { _, _ in
-                            if let first = model.media.first { reader.scrollTo(first.id, anchor: .top) }
-                        }
-                        .onChange(of: model.media.first?.id) { _, _ in
-                            if let id = model.topVisibleID ?? model.selectedID {
-                                reader.scrollTo(id, anchor: .top)
-                            } else if let first = model.media.first {
-                                reader.scrollTo(first.id, anchor: .top)
-                            }
-                        }
-                        .onChange(of: model.selectedID) { _, id in
-                            if model.viewed == nil, let id { reader.scrollTo(id, anchor: .center) }
-                        }
-                        .simultaneousGesture(
-                            MagnificationGesture().onChanged { v in
-                                if baseDensity == nil { baseDensity = model.density }
-                                model.density = min(250, max(76, (baseDensity ?? 150) * v))
-                            }.onEnded { _ in
-                                baseDensity = nil
-                                model.persist()
-                            }
-                        )
-                        #if os(macOS)
-                            .focusable().focused($inGrid).focusEffectDisabled()
-                            .onAppear { inGrid = true }
-                            .onKeyPress { key in
-                                let n = max(1, Int((geometry.size.width - 24) / (model.density + 5)))
-                                let steps: [KeyEquivalent: Int] = [
-                                    .leftArrow: -1, .rightArrow: 1, .upArrow: -n, .downArrow: n,
-                                ]
-                                if let step = steps[key.key] {
-                                    let i =
-                                        model.media.firstIndex(where: { $0.id == model.selectedID })
-                                        ?? (step > 0 ? -1 : 0)
-                                    let j = max(0, min(model.media.count - 1, i + step))
-                                    model.selectedID = model.media[j].id
-                                    model.persist()
-                                    return .handled
-                                }
-                                if key.key == .return,
-                                    let item = model.media.first(where: { $0.id == model.selectedID })
-                                        ?? model.media.first
-                                {
-                                    model.view(item)
-                                    return .handled
-                                }
-                                return .ignored
-                            }
-                        #endif
+                        if model.media.isEmpty { emptyState }
                     }
                 }
-            }
+            #else
+                if model.media.isEmpty {
+                    emptyState
+                } else {
+                    GeometryReader { geometry in
+                        ScrollViewReader { reader in
+                            ScrollView {
+                                LazyVGrid(
+                                    columns: [GridItem(.adaptive(minimum: CGFloat(model.density)), spacing: 5)],
+                                    spacing: 5
+                                ) {
+                                    ForEach(model.media) { item in
+                                        if let cat = model.catalog {
+                                            Button {
+                                                model.view(item)
+                                            } label: {
+                                                ThumbnailCell(
+                                                    item: item, cat: cat, selected: item.id == model.selectedID)
+                                            }.buttonStyle(.plain).id(item.id).accessibilityLabel(item.name).background {
+                                                GeometryReader { cell in
+                                                    Color.clear.preference(
+                                                        key: GridPositions.self,
+                                                        value: [item.id: cell.frame(in: .named("galleryViewport")).maxY]
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }.padding(.horizontal, 12)
+                            }.coordinateSpace(name: "galleryViewport").onPreferenceChange(GridPositions.self) {
+                                positions in
+                                guard model.viewed == nil,
+                                    let first = model.media.first(where: { (positions[$0.id] ?? -1) > 1 }),
+                                    model.topVisibleID != first.id
+                                else { return }
+                                model.topVisibleID = first.id
+                                model.persist()
+                            }.task(id: model.scrollRequest) {
+                                guard let id = model.scrollRequest?.id else { return }
+                                await Task.yield()
+                                if !Task.isCancelled { reader.scrollTo(id, anchor: .top) }
+                            }.onChange(of: model.selectedID) { _, id in
+                                if model.viewed == nil, let id { reader.scrollTo(id, anchor: .center) }
+                            }.simultaneousGesture(
+                                MagnificationGesture().onChanged { v in
+                                    if baseDensity == nil { baseDensity = model.density }
+                                    model.density = min(250, max(76, (baseDensity ?? 150) * v))
+                                }.onEnded { _ in
+                                    baseDensity = nil
+                                    model.persist()
+                                })
+                        }
+                    }
+                }
+            #endif
             Divider()
             HStack(spacing: 7) {
                 if model.scanning {
                     ProgressView().controlSize(.mini)
-                    Text("已扫描 \(model.scanCount)")
+                    Text(model.readingMetadata ? "正在补充拍摄信息" : "已登记 " + model.scanCount.formatted() + " 项").lineLimit(1)
                     Button("暂停") { model.pause() }.buttonStyle(.borderless)
                 } else {
                     Image(systemName: model.catalog?.readOnly == true ? "lock" : "checkmark.circle").foregroundStyle(
                         .secondary)
-                    Text(model.notice.isEmpty ? "图库已打开" : model.notice).lineLimit(1)
+                    Text(model.notice.isEmpty ? (model.paused ? "扫描已暂停" : "图库已打开") : model.notice).lineLimit(1)
+                    if model.paused { Button("继续") { model.startScan() }.buttonStyle(.borderless) }
                 }
                 Spacer()
                 if model.total > model.pageSize {
@@ -181,13 +176,7 @@ struct GalleryView: View {
                     }.disabled(model.offset + model.pageSize >= model.total)
                 }
             }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 15).padding(.vertical, 8)
-        }
-        .task(id: "\(model.selection.key)-\(model.revision)-\(model.catalog?.info.libraryId.uuidString ?? "")") {
-            guard let cat = model.catalog else { return }
-            let sel = model.selection
-            if let result = try? await offMain({ try cat.months(sel) }), !Task.isCancelled { months = result }
-        }
-        .confirmationDialog("恢复所有待删除标记？", isPresented: $restorePrompt) {
+        }.background(.background).confirmationDialog("恢复所有待删除标记？", isPresented: $restorePrompt) {
             Button("恢复全部") {
                 model.writeAction { cat in
                     try cat.restorePending()
@@ -195,6 +184,23 @@ struct GalleryView: View {
                 }
             }
         }
+    }
+    @ViewBuilder private var emptyState: some View {
+        if model.loadingPage {
+            ProgressView("正在打开这一页…").frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ContentUnavailableView(
+                model.findText.isEmpty
+                    ? (model.scanning && !model.readingMetadata && model.selection.shelf == .all
+                        ? "此处暂未收录媒体" : "这里还没有媒体") : "未找到匹配的媒体", systemImage: model.selection.shelf.symbol,
+                description: Text(model.selection.shelf == .pending ? "整理时按 D 或上滑，标记的项目会出现在这里。" : "可切换文件夹、调整筛选或刷新索引。"))
+        }
+    }
+    private func chooseMonth(_ month: String) {
+        model.selection.month = month
+        model.offset = 0
+        showTimeline = false
+        model.reload()
     }
     var options: some View {
         Menu {
@@ -208,9 +214,7 @@ struct GalleryView: View {
                         model.reload()
                         model.persist()
                     })
-            ) {
-                ForEach(Order.allCases, id: \.self) { Text($0.title).tag($0) }
-            }
+            ) { ForEach(Order.allCases, id: \.self) { Text($0.title).tag($0) } }
             Menu("缩略图大小") {
                 ForEach([90, 140, 195, 245], id: \.self) { n in
                     Button("\(n) 点") {
@@ -228,8 +232,9 @@ struct GalleryView: View {
                 model.report = nil
                 model.transferSheet = true
             }.disabled(!model.canEdit)
-            Button("导出关系清单") { model.writeAction { cat in "已保存 " + (try cat.exportManifest()).lastPathComponent } }
-                .disabled(!model.canEdit)
+            Button("导出关系清单") {
+                model.writeAction(afterScan: true) { cat in "已保存 " + (try cat.exportManifest()).lastPathComponent }
+            }.disabled(!model.canEdit)
             Button("备份索引与整理记录") { model.writeAction { cat in "已备份至 backups/" + (try cat.backup()).lastPathComponent } }
                 .disabled(!model.canEdit)
             #if os(macOS)
@@ -244,17 +249,17 @@ struct GalleryView: View {
         }.accessibilityLabel("图库选项")
     }
 }
-struct ThumbnailCell: View {
-    let item: Asset
-    let cat: Catalog
-    let selected: Bool
-    @ViewState private var img: CGImage?
-    var body: some View {
-        Rectangle().fill(.quaternary.opacity(0.65)).aspectRatio(1, contentMode: .fit)
-            .overlay {
+#if !os(macOS)
+    struct ThumbnailCell: View {
+        let item: Asset
+        let cat: Catalog
+        let selected: Bool
+        @ViewState private var img: CGImage?
+        var body: some View {
+            Rectangle().fill(.quaternary.opacity(0.65)).aspectRatio(1, contentMode: .fit).overlay {
                 GeometryReader { geo in
                     ZStack {
-                        if let img {
+                        if let img = img ?? Thumbnails.shared.cached(item, in: cat) {
                             Image(decorative: img, scale: 1).resizable().scaledToFill().frame(
                                 width: geo.size.width, height: geo.size.height
                             ).clipped()
@@ -266,8 +271,7 @@ struct ThumbnailCell: View {
                         }
                     }.frame(width: geo.size.width, height: geo.size.height)
                 }
-            }
-            .overlay(alignment: .bottomLeading) {
+            }.overlay(alignment: .bottomLeading) {
                 HStack(spacing: 4) {
                     if item.isVideo { Image(systemName: "play.fill") }
                     if item.favorite { Image(systemName: "heart.fill") }
@@ -275,12 +279,14 @@ struct ThumbnailCell: View {
                         Image(systemName: item.review == "pending" ? "tray.fill" : "checkmark.circle.fill")
                     }
                 }.font(.caption2.bold()).foregroundStyle(.white).shadow(radius: 2).padding(6)
-            }.clipShape(RoundedRectangle(cornerRadius: 5))
-            .overlay { if selected { RoundedRectangle(cornerRadius: 5).strokeBorder(.tint, lineWidth: 3) } }
-            .task(id: "\(item.id)-\(item.modified)") {
+            }.clipShape(RoundedRectangle(cornerRadius: 5)).overlay {
+                if selected { RoundedRectangle(cornerRadius: 5).strokeBorder(.tint, lineWidth: 3) }
+            }.task(id: "\(item.id)-\(item.modified)") {
                 img = nil
                 let image = await Thumbnails.shared.image(item, in: cat)
                 if !Task.isCancelled { img = image }
             }
+        }
     }
-}
+
+#endif

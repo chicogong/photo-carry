@@ -15,10 +15,16 @@ public final class Thumbnails: @unchecked Sendable {
     private let memory = NSCache<NSString, CGImage>()
     private init() { memory.totalCostLimit = 96 * 1024 * 1024 }
 
+    private func key(_ asset: Asset, _ catalog: Catalog, _ pixels: Int) -> NSString {
+        "\(catalog.info.libraryId)-\(asset.id)-\(asset.modified.bitPattern)-\(asset.size)-\(pixels)" as NSString
+    }
+    public func cached(_ asset: Asset, in catalog: Catalog, pixels: Int = 384) -> CGImage? {
+        memory.object(forKey: key(asset, catalog, pixels))
+    }
     public func image(_ asset: Asset, in catalog: Catalog, pixels: Int = 384) async -> CGImage? {
         guard !Task.isCancelled else { return nil }
-        let key = "\(catalog.info.libraryId)-\(asset.id)-\(asset.modified.bitPattern)-\(asset.size)-\(pixels)"
-        if let hit = memory.object(forKey: key as NSString) { return hit }
+        let key = key(asset, catalog, pixels)
+        if let hit = memory.object(forKey: key) { return hit }
         let gate = DecodeGate()
         return await withTaskCancellationHandler(
             operation: {
@@ -51,13 +57,17 @@ public final class Thumbnails: @unchecked Sendable {
                                 return CGImageSourceCreateThumbnailAtIndex(
                                     source, 0,
                                     [
-                                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                        (pixels <= 512
+                                            ? kCGImageSourceCreateThumbnailFromImageIfAbsent
+                                            : kCGImageSourceCreateThumbnailFromImageAlways): true,
                                         kCGImageSourceCreateThumbnailWithTransform: true,
                                         kCGImageSourceThumbnailMaxPixelSize: pixels,
                                         kCGImageSourceShouldCacheImmediately: true,
                                     ] as CFDictionary)
                             }
-                            if let decoded, let file = cache, !catalog.readOnly, operation?.isCancelled == false {
+                            if let decoded, pixels <= 512, !catalog.readOnly, operation?.isCancelled == false,
+                                let file = self.cacheURL(asset, catalog, pixels: pixels, create: true)
+                            {
                                 let bytes = NSMutableData()
                                 if let sink = CGImageDestinationCreateWithData(
                                     bytes, UTType.jpeg.identifier as CFString, 1, nil)
@@ -82,16 +92,30 @@ public final class Thumbnails: @unchecked Sendable {
                 }
             }, onCancel: { gate.cancel() })
     }
-    private func cacheURL(_ asset: Asset, _ catalog: Catalog, pixels: Int) -> URL? {
-        guard UUID(uuidString: asset.id) != nil, !catalog.transient,
-            let base = try? catalog.managedDir("thumbnails", create: !catalog.readOnly)
-        else { return nil }
-        let shard = base.appendingPathComponent(String(asset.id.prefix(2)))
-        guard (try? Disk.directory(shard, create: !catalog.readOnly)) != nil else { return nil }
-        let file = shard.appendingPathComponent("\(asset.id)-\(asset.modified.bitPattern)-\(asset.size)-\(pixels).jpg")
-        guard (try? Disk.regular(file, managed: true)) != nil else { return nil }
-        return file
+    private func cacheURL(_ asset: Asset, _ catalog: Catalog, pixels: Int, create: Bool = false) -> URL? {
+        guard !catalog.transient, UUID(uuidString: asset.id) != nil else { return nil }
+        do {
+            let base: URL
+            if create {
+                base = try catalog.managedDir("thumbnails")
+            } else {
+                try Disk.directory(catalog.management)
+                base = catalog.management.appendingPathComponent("thumbnails")
+                try Disk.directory(base)
+            }
+            let shard = base.appendingPathComponent(String(asset.id.prefix(2)))
+            try Disk.directory(shard, create: create)
+            let file = shard.appendingPathComponent(
+                "\(asset.id)-\(asset.modified.bitPattern)-\(asset.size)-\(pixels).jpg")
+            if let node = try Disk.node(file) {
+                guard node.st_mode & S_IFMT == S_IFREG, node.st_nlink == 1 else { return nil }
+            } else if !create {
+                return nil
+            }
+            return file
+        } catch { return nil }
     }
+
 }
 private final class DecodeGate: @unchecked Sendable {
     private let lock = NSLock()

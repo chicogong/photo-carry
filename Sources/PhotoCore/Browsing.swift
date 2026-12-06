@@ -33,7 +33,7 @@ public enum Order: String, CaseIterable, Codable, Sendable {
         }
     }
 }
-public struct Selection: Equatable, Sendable {
+public struct Selection: Hashable, Sendable {
     public var shelf: Shelf = .all
     public var folder: String?
     public var search = ""
@@ -77,7 +77,7 @@ public struct Resource: Codable, Sendable {
     public let role: String
     public var originalFilename: String? = nil
 }
-public struct LocationPrefs: Codable, Sendable {
+public struct LocationPrefs: Codable, Sendable, Equatable {
     public var offset = 0
     public var firstVisible: String?
     public var anchor: String?
@@ -133,7 +133,57 @@ extension Catalog {
         }
         return (source + " WHERE " + terms.joined(separator: " AND "), args)
     }
+    // Seek directly into a leaf's date index. For a broad subtree the first global window
+    // often contains a full page. Falling back to the complete range preserves the exact order.
+    private func folderPage(_ folder: String, order: Order, offset: Int, limit: Int) throws -> [Asset] {
+        let visible = "owner IS NULL AND kind!='sidecar' AND missing=0"
+        let sort = order == .newest ? "taken DESC,path" : "taken ASC,path DESC"
+        let finalOrder = order == .newest ? "a.taken DESC,a.path" : "a.taken ASC,a.path DESC"
+        func materialize(_ sql: String, _ args: [SQL]) throws -> [Asset] {
+            let query =
+                "WITH page AS MATERIALIZED (" + sql + ") SELECT " + fields
+                + " FROM page JOIN assets a ON a.path=page.path LEFT JOIN flags f ON f.id=a.id ORDER BY " + finalOrder
+            return try reader.run(query, args).map(Asset.init)
+        }
+        let bounds: [SQL] = [.text(folder + "/"), .text(folder + "0")]
+        // Old or interrupted indexes may be missing directory rows. Check the media index itself.
+        let descendants = try reader.run(
+            "SELECT 1 FROM assets INDEXED BY asset_folder_timeline WHERE " + visible
+                + " AND folder>=? AND folder<? LIMIT 1", bounds)
+        let tail: [SQL] = [.int(Int64(limit)), .int(Int64(offset))]
+        let base = "SELECT path,taken FROM assets INDEXED BY asset_folder_timeline WHERE " + visible
+        if descendants.isEmpty {
+            return try materialize(
+                base + " AND folder=? ORDER BY " + sort + " LIMIT ? OFFSET ?", [.text(folder)] + tail)
+        }
+        if offset <= 1024 - limit {
+            let pool =
+                "SELECT path,taken FROM assets INDEXED BY asset_timeline WHERE " + visible + " ORDER BY " + sort
+                + " LIMIT ?"
+            let result = try materialize(
+                "SELECT path,taken FROM (" + pool + ") WHERE path>=? AND path<? ORDER BY " + sort + " LIMIT ? OFFSET ?",
+                [.int(Int64(2 * (offset + limit)))] + bounds + tail)
+            if result.count == limit { return result }
+        }
+        return try materialize(
+            base + " AND folder=? UNION ALL " + base + " AND folder>=? AND folder<? ORDER BY " + sort
+                + " LIMIT ? OFFSET ?", [.text(folder)] + bounds + tail)
+    }
+    private func plainFolder(_ s: Selection) -> String? {
+        guard s.shelf == .all, s.search.isEmpty, s.month.isEmpty, let folder = s.folder, !folder.isEmpty else {
+            return nil
+        }
+        return folder
+    }
     public func page(_ s: Selection = Selection(), offset: Int = 0, limit: Int = 120) throws -> [Asset] {
+        let offset = max(0, offset)
+        let limit = min(max(0, limit), 1000)
+        return try reader.cachedPage(s, offset: offset, limit: limit) { try fetchPage(s, offset: offset, limit: limit) }
+    }
+    private func fetchPage(_ s: Selection, offset: Int, limit: Int) throws -> [Asset] {
+        if let folder = plainFolder(s), s.order != .name {
+            return try folderPage(folder, order: s.order, offset: offset, limit: limit)
+        }
         let (from, args) = predicate(s)
         let ordering: String
         switch s.order {
@@ -141,24 +191,49 @@ extension Catalog {
         case .oldest: ordering = "a.taken ASC,a.path DESC"
         case .name: ordering = "a.name COLLATE NOCASE,a.path"
         }
-        return try db.run(
+        return try reader.run(
             "SELECT " + fields + from + " ORDER BY " + ordering + " LIMIT ? OFFSET ?",
             args + [.int(Int64(min(max(0, limit), 1000))), .int(Int64(max(0, offset)))]
         ).map(Asset.init)
     }
     public func count(_ s: Selection = Selection()) throws -> Int {
-        let (from, args) = predicate(s)
+        try statistics.cachedCount(s) { try fetchCount(s) }
+    }
+    private func fetchCount(_ s: Selection) throws -> Int {
+        if let folder = plainFolder(s) {
+            let base =
+                "SELECT count(*) FROM assets INDEXED BY asset_folder_timeline WHERE owner IS NULL AND kind!='sidecar' AND missing=0 AND "
+            let rows = try statistics.run(
+                base + "folder=? UNION ALL " + base + "folder>=? AND folder<?",
+                [.text(folder), .text(folder + "/"), .text(folder + "0")])
+            return rows.reduce(0) { $0 + Int($1[0].integer) }
+        }
+        let (from, args) = predicate(s, monthIndex: s.shelf == .all && s.folder == nil)
         let counted =
             [Shelf.all, .videos, .missing].contains(s.shelf)
             ? from.replacingOccurrences(of: " LEFT JOIN flags f ON f.id=a.id", with: "") : from
-        return Int(try db.run("SELECT count(*)" + counted, args).first?[0].integer ?? 0)
+        return Int(try statistics.run("SELECT count(*)" + counted, args).first?[0].integer ?? 0)
     }
     public func asset(id: String) throws -> Asset? {
         try db.run("SELECT " + fields + " FROM assets a LEFT JOIN flags f ON f.id=a.id WHERE a.id=?", [.text(id)]).first
             .map(Asset.init)
     }
+    public func folderChild(_ path: String) throws -> (path: String, hasChildren: Bool)? {
+        try reader.run(
+            "SELECT path,EXISTS(SELECT 1 FROM folders c WHERE c.parent=d.path) FROM folders d WHERE path=?",
+            [.text(path)]
+        ).first.map { ($0[0].string, $0[1].integer != 0) }
+    }
+    public func folderChildren(of parent: String, limit: Int) throws -> [(path: String, hasChildren: Bool)] {
+        try reader.run(
+            """
+            SELECT d.path,EXISTS(SELECT 1 FROM folders c WHERE c.parent=d.path)
+            FROM folders d WHERE d.parent=? ORDER BY d.name,d.path LIMIT ?
+            """, [.text(parent), .int(Int64(limit))]
+        ).map { ($0[0].string, $0[1].integer != 0) }
+    }
     public func childFolders(of folder: String = "", offset: Int = 0, limit: Int = 80) throws -> [String] {
-        try db.run(
+        try reader.run(
             "SELECT path FROM folders WHERE parent=? ORDER BY name,path LIMIT ? OFFSET ?",
             [.text(folder), .int(Int64(limit)), .int(Int64(offset))]
         ).map { $0[0].string }
@@ -168,7 +243,9 @@ extension Catalog {
         s.month = ""
         let (origin, args) = predicate(s, monthIndex: true)
         let from = origin.replacingOccurrences(of: " LEFT JOIN flags f ON f.id=a.id", with: "")
-        return try db.run("SELECT DISTINCT a.month AS month" + from + " ORDER BY month DESC", args).map { $0[0].string }
+        return try statistics.run("SELECT DISTINCT a.month AS month" + from + " ORDER BY month DESC", args).map {
+            $0[0].string
+        }
     }
     public func resources(for id: String) throws -> [Resource] {
         try db.run(
@@ -185,7 +262,7 @@ extension Catalog {
         }
     }
     public func pendingTotals() throws -> (count: Int, bytes: Int64) {
-        let r = try db.run(
+        let r = try statistics.run(
             """
             SELECT count(DISTINCT f.id),coalesce(sum(a.size),0) FROM flags f JOIN assets a ON (a.id=f.id OR a.owner=f.id)
             WHERE f.review='pending' AND a.missing=0
@@ -240,7 +317,7 @@ extension Catalog {
         }
     }
     public func preferences(_ key: String) throws -> LocationPrefs {
-        guard let text = try db.run("SELECT value FROM prefs WHERE scope=?", [.text(key)]).first?[0].string else {
+        guard let text = try reader.run("SELECT value FROM prefs WHERE scope=?", [.text(key)]).first?[0].string else {
             return LocationPrefs()
         }
         return (try? JSONDecoder().decode(LocationPrefs.self, from: Data(text.utf8))) ?? LocationPrefs()
