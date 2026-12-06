@@ -236,7 +236,7 @@ private struct PhoneGrid: View {
                                     item: item, cat: cat, selected: item.id == model.selectedID,
                                     returnedFromPreview: cat.source.isCloud && model.viewed == nil && item.id == model.selectedID)
                             }.buttonStyle(.plain).contentShape(Rectangle())
-                                .accessibilityElement(children: .ignore).accessibilityLabel(item.name).id(item.id)
+                                .accessibilityLabel(item.name).id(item.id)
                         }
                     }
                 }.scrollTargetLayout()
