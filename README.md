@@ -1,8 +1,10 @@
 # PhotoCarry · 随身硬盘相册
 
-PhotoCarry 0.2.0 可以直接浏览普通目录中的照片与视频。索引、缩略图、收藏、待删除标记和迁移映射都保存在所选图库根目录的 `.photocarry/`。同一块硬盘接到另一台设备后，重新授权该目录即可读取同一份图库。
+PhotoCarry 0.2.1 可以直接浏览普通目录中的照片与视频。索引、缩略图、收藏、待删除标记和迁移映射都保存在所选图库根目录的 `.photocarry/`。同一块硬盘接到另一台设备后，重新授权该目录即可读取同一份图库。
 
 ![PhotoCarry 中的示例图库](Docs/图库预览.jpg)
+
+0.2.1 修复了从 Mac 图库点击视频时播放器初始化闪退的问题。原生窗口测试覆盖点击视频、播放、暂停、返回图库和再次打开。
 
 ## 在 Mac 上试用
 
@@ -11,7 +13,7 @@ PhotoCarry 0.2.0 可以直接浏览普通目录中的照片与视频。索引、
 3. 点击 **打开图库**，选择外置盘根目录或普通照片目录。再次使用时，从 **最近图库** 打开同一目录。应用会恢复上次的文件夹和分页位置。选择整个盘和选择盘中的子目录，会得到不同的图库。
 4. 左侧打开目录、收藏或待删除，右上角的图库选项可以调整排序、缩略图大小、刷新索引、备份、导出清单和发起迁移。网格每页最多 120 项，时间线可以直接跳到月份。
 5. 第一次打开时，文件先分批进入网格，拍摄时间、地点和 Live Photo 配对随后补齐。点击文件夹会优先登记该目录。底部可以暂停或继续，已有照片可以照常浏览。
-6. 从 0.1 升级，请退出旧版后打开 0.2.0，选择同一个图库根目录。新版会读取旧索引并续上中断的队列。已完成的图库直接打开。离线期间改过深层目录时，可进入该目录核对，或选择 **刷新索引**。用完后通过 **切换图库 → 关闭图库** 关闭，再从系统推出硬盘。
+6. 从 0.1 升级，请退出旧版后打开新版，选择同一个图库根目录。新版会读取旧索引并续上中断的队列。已完成的图库直接打开。离线期间改过深层目录时，可进入该目录核对，或选择 **刷新索引**。用完后通过 **切换图库 → 关闭图库** 关闭，再从系统推出硬盘。
 
 ## 整理一张照片
 
@@ -71,9 +73,9 @@ tool="/Applications/PhotoCarry.app/Contents/Helpers/photocarry"
 ## 源码与构建
 
 - Xcode 用户可打开 **PhotoCarry.xcodeproj**，选择 **PhotoCarry** 方案及 Mac、iPhone 或 iPad 目的地。手机工程最低 iOS / iPadOS 17，安装到个人设备时，在 Signing & Capabilities 选择自己的开发团队。此交付包含移动端源码，真机验收状态见下方报告。
-- Mac 使用 Swift、SwiftUI、AppKit、SQLite、ImageIO、AVFoundation、PhotoKit 和 FSEvents。项目直接调用系统 SQLite，无第三方包下载。Swift Package 支持构建共享核心、Mac 可执行文件和 CLI。
+- Mac 使用 Swift、SwiftUI、AppKit、SQLite、ImageIO、AVFoundation、AVKit、PhotoKit 和 FSEvents。项目直接调用系统 SQLite，无第三方包下载。Swift Package 支持构建共享核心、Mac 可执行文件和 CLI。
 - 在本目录运行 `Scripts/build-mac.sh` 生成当前机器架构的 `dist/PhotoCarry.app`。运行 `PHOTOCARRY_UNIVERSAL=1 Scripts/build-mac.sh /新的输出目录` 可以生成双架构应用。构建和测试请使用带 Swift 6 的开发工具。
-- 运行 `Scripts/test-mac.sh` 做功能回归。设置 `PHOTOCARRY_BENCHMARK=1` 后运行 `Scripts/test-mac.sh -c release --filter catalogScale`，可以复现百万条索引测试。50 GiB 稀疏视频夹具需在支持稀疏文件的 APFS 测试目录中显式启用。
+- 运行 `Scripts/check-ui.sh` 在原生窗口验证视频播放、文件夹点击和整理操作。运行 `Scripts/test-mac.sh` 做核心功能回归。设置 `PHOTOCARRY_BENCHMARK=1` 后运行 `Scripts/test-mac.sh -c release --filter catalogScale`，可以复现百万条索引测试。50 GiB 稀疏视频夹具需在支持稀疏文件的 APFS 测试目录中显式启用。
 
 本次升级的侧栏点击、实盘续扫与性能数据见 [0.2.0 实测记录](Docs/0.2.0-实测记录.md)。原始实施计划见 [0.1.0 实施与验收](Docs/实施计划与验收.md)，示例素材见 [视觉素材](Docs/视觉素材.md)。
 

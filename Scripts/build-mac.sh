@@ -17,6 +17,16 @@ trap 'rm -rf "$temp_bundle"' EXIT
 contents="$temp_bundle/PhotoCarry.app/Contents"
 mkdir -p "$contents"/{MacOS,Helpers,Resources}
 cp "$binaries/PhotoCarryDesktop" "$contents/MacOS/PhotoCarry"
+# SwiftUI's video player resolves its AVKit superclass at runtime on macOS.
+for arch in $(lipo -archs "$contents/MacOS/PhotoCarry"); do
+    if ! otool -arch "$arch" -l "$contents/MacOS/PhotoCarry" | awk '
+        $1 == "cmd" { command = $2 }
+        command == "LC_LOAD_DYLIB" && $1 == "name" && $2 ~ /\/AVKit\.framework\// { found = 1 }
+        END { exit !found }'; then
+        echo "构建失败：$arch 可执行文件缺少 AVKit 播放依赖。" >&2
+        exit 1
+    fi
+done
 cp "$binaries/photocarry" "$contents/Helpers/photocarry"
 cp "$project_dir/App/Mac-Info.plist" "$contents/Info.plist"
 cp "$project_dir/App/PhotoCarry.icns" "$project_dir/App/Brand.png" "$contents/Resources/"

@@ -15,7 +15,7 @@ sources=("$project_dir"/Sources/PhotoCore/*.swift)
 for file in "$project_dir"/Sources/PhotoCarryApp/*.swift; do
     if [[ "$(basename "$file")" != App.swift ]]; then sources+=("$file"); fi
 done
-swiftc -parse-as-library -swift-version 5 -target "$(uname -m)-apple-macos14.0" "${sources[@]}" "$project_dir/Tests/NativeUI/Smoke.swift" -lsqlite3 -o "$app/Contents/MacOS/Smoke"
+swiftc -parse-as-library -swift-version 5 -target "$(uname -m)-apple-macos14.0" "${sources[@]}" "$project_dir/Tests/NativeUI/Smoke.swift" -lsqlite3 -framework AVKit -o "$app/Contents/MacOS/Smoke"
 "$app/Contents/MacOS/Smoke" "$fixture_dir/沿途 · 示例图库" "$fixture_dir/screens"
 if [[ -n "${1:-}" ]]; then
     if [[ -e "$1" ]]; then echo "截图输出目录已存在，请选择新目录。" >&2; exit 2; fi

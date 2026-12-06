@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import SwiftUI
 
 #if canImport(PhotoCore)
@@ -9,8 +10,9 @@ typealias ViewState<Value> = SwiftUI.State<Value>
 
 @main enum Smoke {
     @MainActor static weak var observed: LibraryModel?
-    @MainActor static func wait(_ reason: String, _ predicate: () -> Bool) async throws {
-        for _ in 0..<2000 {
+    @MainActor static func wait(_ reason: String, timeout: Duration = .seconds(12), _ predicate: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
             if predicate() { return }
             try await Task.sleep(nanoseconds: 5_000_000)
         }
@@ -95,6 +97,52 @@ typealias ViewState<Value> = SwiftUI.State<Value>
         }
         try await wait("disclosure click") { table.isItemExpanded(table.item(atRow: r)) }
     }
+    // Resolve the playback view by name so the test itself cannot cause AVKit to be linked.
+    @MainActor static func player(in view: NSView) -> AVPlayer? {
+        if let type = NSClassFromString("AVPlayerView"), view.isKind(of: type) {
+            return view.value(forKey: "player") as? AVPlayer
+        }
+        return view.subviews.lazy.compactMap { player(in: $0) }.first
+    }
+    @MainActor static func press(_ characters: String, code: UInt16, window: NSWindow) {
+        for type: NSEvent.EventType in [.keyDown, .keyUp] {
+            if let event = NSEvent.keyEvent(
+                with: type, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, characters: characters,
+                charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code
+            ) { window.sendEvent(event) }
+        }
+    }
+    @MainActor static func playVideo(
+        at n: Int, grid: NSCollectionView, model: LibraryModel, host: NSView, window: NSWindow
+    ) async throws {
+        let video = model.media[n]
+        let index = IndexPath(item: n, section: 0)
+        grid.scrollToItems(at: [index], scrollPosition: .nearestVerticalEdge)
+        try await wait("video cell visible") { grid.item(at: index) != nil }
+        guard let rect = grid.collectionViewLayout?.layoutAttributesForItem(at: index)?.frame else {
+            throw CarryError("Missing video click target")
+        }
+        print("VIDEO_CLICK"); fflush(stdout)
+        try click(NSPoint(x: rect.midX, y: rect.midY), table: grid, window: window)
+        try await wait("video viewer and native player") {
+            model.viewed?.id == video.id && player(in: host) != nil
+        }
+        guard let active = player(in: host) else { throw CarryError("Missing player") }
+        try await wait("video ready", timeout: .seconds(30)) {
+            active.currentItem?.status == .readyToPlay || active.currentItem?.status == .failed
+        }
+        guard active.currentItem?.status == .readyToPlay else {
+            throw active.currentItem?.error ?? CarryError("Video could not play")
+        }
+        press(" ", code: 49, window: window)
+        try await wait("video playback clock advanced") { active.currentTime().seconds > 0.12 && active.rate > 0 }
+        press(" ", code: 49, window: window)
+        try await wait("video paused") { active.timeControlStatus == .paused }
+        press("\u{1b}", code: 53, window: window)
+        try await wait("video closed and released") { model.viewed == nil && active.currentItem == nil }
+        print("VIDEO_PLAY_PAUSE_RETURN PASS"); fflush(stdout)
+    }
     @MainActor static func realDrive(_ path: String, model: LibraryModel, host: NSView, window: NSWindow) async throws {
         let root = URL(fileURLWithPath: path, isDirectory: true)
         model.open(root, access: .existingReadOnly)
@@ -116,6 +164,16 @@ typealias ViewState<Value> = SwiftUI.State<Value>
             for child in nested.prefix(4) {
                 try await select(child, 0.90, 0.54, table: table, window: window, model: model)
             }
+        }
+        model.change(.videos)
+        try await wait("read-only video page") { model.countReady && !model.loadingPage }
+        let movie = model.media.firstIndex { asset in
+            ["mov", "mp4", "m4v"].contains((asset.name as NSString).pathExtension.lowercased())
+        }
+        if let movie {
+            guard let grid = gallery(in: host) else { throw CarryError("Missing read-only video grid") }
+            try await playVideo(at: movie, grid: grid, model: model, host: host, window: window)
+            print("READ_ONLY_DRIVE_VIDEO PASS")
         }
         guard cat.readOnly, !model.scanning else { throw CarryError("Read-only session unexpectedly started a scan") }
         model.close()
@@ -175,10 +233,7 @@ typealias ViewState<Value> = SwiftUI.State<Value>
                 try await wait("mouse opened the chosen photo") { model.viewed?.id == item.id }
                 try await Task.sleep(nanoseconds: 500_000_000)
                 try capture(host, out.appendingPathComponent("viewer.png"))
-                let event = NSEvent.keyEvent(
-                    with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
-                    context: nil, characters: "d", charactersIgnoringModifiers: "d", isARepeat: false, keyCode: 2)!
-                window.sendEvent(event)
+                press("d", code: 2, window: window)
                 try await wait("D key marked original and advanced") {
                     (try? model.catalog?.asset(id: item.id)?.review) == "pending" && model.viewed?.id != item.id
                 }
@@ -204,6 +259,12 @@ typealias ViewState<Value> = SwiftUI.State<Value>
                 try await wait("search") { model.media.count == 1 && model.media[0].name == "暮色灯塔.jpg" }
                 model.change(.all)
                 try await wait("return to full library") { model.total == 7 && model.media.count == 7 }
+                guard let video = model.media.firstIndex(where: { $0.isVideo }) else {
+                    throw CarryError("Missing sample video")
+                }
+                for _ in 0..<2 {
+                    try await playVideo(at: video, grid: grid, model: model, host: host, window: window)
+                }
                 let addition = root.appendingPathComponent("山野/FSEvents.jpg")
                 try FileManager.default.copyItem(at: root.appendingPathComponent("山野/山脊晨光.jpg"), to: addition)
                 try await wait("automatic FSEvents refresh") { model.total == 8 }

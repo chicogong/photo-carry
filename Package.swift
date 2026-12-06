@@ -11,7 +11,10 @@ let package = Package(
     ],
     targets: [
         .target(name: "PhotoCore", linkerSettings: [.linkedLibrary("sqlite3")]),
-        .executableTarget(name: "PhotoCarryApp", dependencies: ["PhotoCore"]),
+        .executableTarget(
+            name: "PhotoCarryApp", dependencies: ["PhotoCore"],
+            linkerSettings: [.linkedFramework("AVKit")]
+        ),
         .executableTarget(name: "PhotoCarryCLI", dependencies: ["PhotoCore"]),
         .testTarget(name: "PhotoCoreTests", dependencies: ["PhotoCore"])
     ]
