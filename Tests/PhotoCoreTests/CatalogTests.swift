@@ -242,3 +242,58 @@ struct Fixture {
     #expect(try ro.preferences(s.key).anchor == rows[1].id)
     #expect(try c.months(s).count == 1)
 }
+
+@Test func twentyUndoGroupsSurviveReopenAndKeepBulkRestoreTogether() throws {
+    let f = try Fixture()
+    defer { f.remove() }
+    for n in 0..<24 { try f.put("A/\(n).jpg") }
+    let before = try f.inventory()
+    let cat = try Catalog(root: f.url)
+    try cat.scan()
+    let items = try cat.page()
+    for item in items { try cat.mark(item.id, .pending) }
+    try cat.mark(items.last!.id, .pending) // An unchanged flag consumes no undo slot.
+    try cat.restorePending()
+    let reopened = try Catalog(root: f.url)
+    #expect(try reopened.undoCount() == 20)
+    try reopened.undo()
+    #expect(try reopened.pendingTotals().count == 24)
+    for item in items.suffix(19).reversed() { #expect(try reopened.undo() == item.id) }
+    #expect(try reopened.undo() == nil)
+    #expect(try reopened.pendingTotals().count == 5)
+    // Old databases could have unlimited history before the first new write.
+    for i in 0..<25 {
+        try cat.db.run("INSERT INTO history(op,id,favorite,review) VALUES(?,?,0,'')", [.text("legacy-\(i)"), .text(items[0].id)])
+    }
+    for _ in 0..<20 { #expect(try cat.undo() != nil) }
+    #expect(try cat.undo() == nil)
+    #expect(try f.inventory() == before)
+}
+
+@Test func finderReviewListsActualFilesAndRejectsStaleOrReplacedEntries() throws {
+    let f = try Fixture()
+    defer { f.remove() }
+    let a = try f.put("A/twin.jpg")
+    let xmp = try f.put("A/twin.xmp", Data("sidecar".utf8))
+    let b = try f.put("B/twin.jpg")
+    let before = try f.inventory()
+    let cat = try Catalog(root: f.url)
+    try cat.scan()
+    let items = try cat.page()
+    for item in items { try cat.mark(item.id, .pending) }
+    let entries = try cat.pendingOriginals()
+    let local = entries.filter { $0.folder == "A" }
+    #expect(entries.count == 3 && local.filter(\.companion).count == 1)
+    #expect(try Set(cat.originalURLs(for: local).map(\.path)) == Set([a.path, xmp.path]))
+    #expect(throws: CarryError.self) { try cat.originalURLs(for: entries) }
+    try cat.restorePending()
+    #expect(throws: CarryError.self) { try cat.originalURLs(for: local) }
+    try cat.undo()
+    #expect(try f.inventory() == before)
+    try f.fm.removeItem(at: xmp)
+    try f.fm.createSymbolicLink(at: xmp, withDestinationURL: b)
+    #expect(throws: CarryError.self) { try cat.originalURLs(for: local) }
+    try f.fm.removeItem(at: xmp)
+    #expect(throws: CarryError.self) { try cat.originalURLs(for: local) }
+    #expect(try Data(contentsOf: a) == Fixture.jpeg && Data(contentsOf: b) == Fixture.jpeg)
+}

@@ -8,6 +8,24 @@ import SwiftUI
 
 typealias ViewState<Value> = SwiftUI.State<Value>
 
+private final class TestScrollEvent: NSEvent {
+    weak var target: NSWindow?
+    var point = NSPoint.zero
+    var step: NSEvent.Phase = .began
+    var dx: CGFloat = 0, dy: CGFloat = 0
+    var inverted = true
+    override var window: NSWindow? { target }
+    override var windowNumber: Int { target?.windowNumber ?? 0 }
+    override var locationInWindow: NSPoint { point }
+    override var type: NSEvent.EventType { .scrollWheel }
+    override var hasPreciseScrollingDeltas: Bool { true }
+    override var phase: NSEvent.Phase { step }
+    override var momentumPhase: NSEvent.Phase { [] }
+    override var scrollingDeltaX: CGFloat { dx }
+    override var scrollingDeltaY: CGFloat { dy }
+    override var isDirectionInvertedFromDevice: Bool { inverted }
+}
+
 @main enum Smoke {
     @MainActor static weak var observed: LibraryModel?
     @MainActor static func wait(_ reason: String, timeout: Duration = .seconds(12), _ predicate: () -> Bool) async throws {
@@ -118,8 +136,26 @@ typealias ViewState<Value> = SwiftUI.State<Value>
             ) { window.sendEvent(event) }
         }
     }
+    @MainActor static func anchor(in view: NSView) -> PreviewScroll.Anchor? {
+        if let found = view as? PreviewScroll.Anchor { return found }
+        return view.subviews.lazy.compactMap { anchor(in: $0) }.first
+    }
+
+    @MainActor static func scrollDown(in view: NSView, window: NSWindow, inverted: Bool) throws {
+        guard let anchor = anchor(in: view), anchor.bounds.height > 100 else { throw CarryError("Missing preview gesture region") }
+        for (phase, dy) in [(NSEvent.Phase.began, 0), (.changed, 80), (.ended, 0)] {
+            let event = TestScrollEvent()
+            event.target = window
+            event.point = anchor.convert(NSPoint(x: anchor.bounds.midX, y: anchor.bounds.midY), to: nil)
+            event.step = phase
+            event.inverted = inverted
+            event.dy = CGFloat(inverted ? dy : -dy)
+            NSApp.sendEvent(event)
+        }
+    }
+
     @MainActor static func playVideo(
-        at n: Int, grid: NSCollectionView, model: LibraryModel, host: NSView, window: NSWindow, screenshots: URL? = nil
+        at n: Int, grid: NSCollectionView, model: LibraryModel, host: NSView, window: NSWindow, screenshots: URL? = nil, autoplay: Bool = true
     ) async throws {
         let video = model.media[n]
         let index = IndexPath(item: n, section: 0)
@@ -145,10 +181,19 @@ typealias ViewState<Value> = SwiftUI.State<Value>
         guard active.currentItem?.status == .readyToPlay else {
             throw active.currentItem?.error ?? CarryError("Video could not play")
         }
-        press(" ", code: 49, window: window)
-        try await wait("video playback clock advanced") { active.currentTime().seconds > 0.12 && active.rate > 0 }
+        if !autoplay {
+            try await Task.sleep(for: .milliseconds(250))
+            guard active.rate == 0 && active.currentTime().seconds >= 1 else {
+                throw CarryError("Reopened video did not retain pause and playback position")
+            }
+            press(" ", code: 49, window: window)
+        }
+        try await wait("video autoplay clock advanced") { active.currentTime().seconds > 0.12 && active.rate > 0 }
         press(" ", code: 49, window: window)
         try await wait("video paused") { active.timeControlStatus == .paused }
+        if screenshots != nil {
+            await active.seek(to: CMTime(seconds: 1.3, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        }
         if let screenshots {
             let original = window.appearance
             defer { window.appearance = original }
@@ -270,7 +315,16 @@ typealias ViewState<Value> = SwiftUI.State<Value>
                 try await wait("undo restored position") {
                     model.viewed?.id == item.id && (try? model.catalog?.asset(id: item.id)?.review) == ""
                 }
-                model.viewed = nil
+                for inverted in [true, false] {
+                    try await wait("gesture anchor mounted") { anchor(in: host)?.bounds.height ?? 0 > 100 }
+                    try scrollDown(in: host, window: window, inverted: inverted)
+                    try await wait("two fingers down return to current thumbnail") { model.viewed == nil && model.selectedID == item.id }
+                    guard model.bookmark?.id == item.id else { throw CarryError("Lost folder bookmark") }
+                    model.resumeBookmark()
+                    try await wait("resume current photo") { model.viewed?.id == item.id }
+                }
+                print("PREVIEW_TRACKPAD_BOTH_DIRECTIONS PASS")
+                model.returnToGrid()
                 guard let table = outline(in: host) else { throw CarryError("Native outline missing") }
                 for size in [NSSize(width: 1090, height: 710), NSSize(width: 810, height: 520), NSSize(width: 650, height: 450)] {
                     window.setContentSize(size)
@@ -303,16 +357,23 @@ typealias ViewState<Value> = SwiftUI.State<Value>
                     throw CarryError("Missing sample video")
                 }
                 for pass in 0..<2 {
+                    UserDefaults.standard.set(pass == 0, forKey: ViewerDefaults.autoplay)
                     try await playVideo(at: video, grid: grid, model: model, host: host, window: window,
-                        screenshots: pass == 0 ? out : nil)
+                        screenshots: pass == 0 ? out : nil, autoplay: pass == 0)
                 }
+                UserDefaults.standard.removeObject(forKey: ViewerDefaults.autoplay)
                 let addition = root.appendingPathComponent("山野/FSEvents.jpg")
                 try FileManager.default.copyItem(at: root.appendingPathComponent("山野/山脊晨光.jpg"), to: addition)
                 try await wait("automatic FSEvents refresh") { model.total == 8 }
+                let savedMovie = model.bookmark?.id
                 model.close()
                 model.open(root)
                 try await wait("completed catalog reopens without restarting scanner") {
                     model.total == 8 && !model.scanning
+                }
+                model.resumeBookmark()
+                try await wait("stable-id bookmark survives reopen and insertion") {
+                    savedMovie != nil && model.viewed?.id == savedMovie && model.viewed?.isVideo == true
                 }
                 model.close()
                 // A real scan is in flight while clicks alternate between two pre-indexed folders.

@@ -25,9 +25,12 @@ typealias ViewState<Value> = SwiftUI.State<Value>
                         Button("关闭图库") { model.close() }.disabled(model.catalog == nil || model.migrating)
                     }
                     CommandGroup(replacing: .undoRedo) {
-                        Button("撤销整理") { model.undo() }.keyboardShortcut("z").disabled(!model.canEdit)
+                        Button("撤销整理") { model.undo() }.keyboardShortcut("z").disabled(!model.canUndo)
                     }
                 }
             #endif
+        #if os(macOS)
+        Settings { PreferencesView(model: model) }
+        #endif
     }
 }

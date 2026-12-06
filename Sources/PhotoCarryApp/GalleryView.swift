@@ -12,9 +12,21 @@ struct GalleryView: View {
     @ObservedObject var model: LibraryModel
     @ViewState private var showTimeline = false
     @ViewState private var months: [String]?
+    @ViewState private var reviewOriginals = false
     @ViewState private var restorePrompt = false
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if let mark = model.bookmark, model.total > 0, model.countReady {
+                Button { model.resumeBookmark() } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: mark.completed ? "checkmark.circle" : "bookmark")
+                        Text(mark.completed ? "已到末尾 · 再看最后一项" : "继续浏览 · 第 " + (mark.index + 1).formatted() + " 项")
+                        Text(mark.name).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                    }.font(.callout)
+                }.buttonStyle(.borderless).padding(.horizontal, GalleryLayout.inset).padding(.vertical, 6)
+                    .accessibilityIdentifier("resume-position")
+                Divider()
+            }
             #if os(macOS)
                 GeometryReader { geometry in
                     ZStack {
@@ -78,23 +90,29 @@ struct GalleryView: View {
             if model.viewed == nil {
                 ToolbarItemGroup(placement: .primaryAction) {
                     #if os(macOS)
+                    if model.selection.shelf == .pending {
+                        Button { reviewOriginals = true } label: { Label("核对待删除原件", systemImage: "checklist") }
+                            .help("核对每个文件夹的清单，在 Finder 中选中真正的原件")
+                    }
                     Button {
                         if reviewShelf { model.showReviewFolder(model.selection.shelf) }
                         else { model.showFolder(model.selection.folder) }
-                    } label: { Label("在 Finder 中打开", systemImage: "folder") }
-                    .help("在 Finder 中打开当前位置")
+                    } label: { Label(reviewShelf ? "打开快捷方式文件夹" : "在 Finder 中打开", systemImage: "folder") }
+                    .help(reviewShelf ? "打开硬盘上的快捷方式文件夹。删除其中的链接会保留原件。" : "在 Finder 中打开当前位置")
                     #endif
                     timeline
                     options
                 }
             }
         }
+        #if os(macOS)
+        .sheet(isPresented: $reviewOriginals) {
+            if let cat = model.catalog { PendingReview(catalog: cat) }
+        }
+        #endif
         .confirmationDialog("恢复所有待删除标记？", isPresented: $restorePrompt) {
             Button("恢复全部") {
-                model.writeAction("已恢复全部标记") { cat in
-                    try cat.restorePending()
-                    return nil
-                }
+                model.restorePending()
             }
         }
     }
@@ -108,7 +126,7 @@ struct GalleryView: View {
                 model.findText.isEmpty
                     ? (model.scanning && !model.readingMetadata && model.selection.shelf == .all
                         ? "此处暂未收录媒体" : "这里还没有媒体") : "未找到匹配的媒体", systemImage: model.selection.shelf.symbol,
-                description: Text(model.selection.shelf == .pending ? "整理时按 D 或上滑可标记项目。" : model.selection.shelf == .favorites ? "在预览中点爱心或按 F 加入收藏。" : "请检查所选文件夹、搜索词和月份筛选。"))
+                description: Text(model.selection.shelf == .missing ? Shelf.missingHelp : model.selection.shelf == .pending ? "整理时按 D 或上滑可标记项目。" : model.selection.shelf == .favorites ? "在预览中点爱心或按 F 加入收藏。" : "请检查所选文件夹、搜索词和月份筛选。"))
         }
     }
     private var timeline: some View {
@@ -164,6 +182,9 @@ struct GalleryView: View {
 
     @ViewBuilder private var optionItems: some View {
         if model.selection.shelf == .pending {
+            #if os(macOS)
+            Button("核对待删除原件…") { reviewOriginals = true }
+            #endif
             Button("恢复全部标记") { restorePrompt = true }.disabled(model.total == 0 || !model.canEdit)
             Button("导出待处理清单") {
                 model.writeAction("已保存 ", afterScan: true) { try $0.exportManifest(pendingOnly: true) }
@@ -193,7 +214,6 @@ struct GalleryView: View {
         Button("刷新索引") { model.startScan() }.disabled(
             model.scanning || model.migrating || model.catalog?.readOnly == true && model.catalog?.transient != true
         )
-        Button(model.catalog?.source.isCloud == true ? "重建云端文件目录" : "重新读取全部媒体元数据") { model.startScan(rebuild: true) }.disabled(model.scanning || !model.canEdit)
         if model.catalog?.source.isCloud != true {
             Button("Apple 相册迁移…") {
                 model.report = nil
@@ -203,8 +223,11 @@ struct GalleryView: View {
         Button("导出关系清单") {
             model.writeAction("已保存 ", afterScan: true) { try $0.exportManifest() }
         }.disabled(!model.canEdit)
-        Button("备份索引与整理记录") { model.writeAction("已备份至 backups/") { try $0.backup() } }
-            .disabled(!model.canEdit)
+        #if os(macOS)
+        SettingsLink { Label("设置…", systemImage: "gearshape") }
+        #else
+        NavigationLink { PreferencesView(model: model) } label: { Label("设置", systemImage: "gearshape") }
+        #endif
         #if os(macOS)
             Button("在 Finder 中打开图库根目录") { model.showFolder(nil) }
             Button("在 Finder 中显示管理目录") {

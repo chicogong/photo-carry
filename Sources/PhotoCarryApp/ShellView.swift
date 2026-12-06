@@ -19,7 +19,17 @@ struct ShellView: View {
         ZStack {
             if model.catalog == nil {
                 if model.opening { ProgressView("正在打开图库…").frame(maxWidth: .infinity, maxHeight: .infinity) }
-                else { WelcomeView(model: model) }
+                else {
+                    #if os(iOS)
+                    NavigationStack {
+                        WelcomeView(model: model).toolbar {
+                            NavigationLink { PreferencesView(model: model) } label: { Label("设置", systemImage: "gearshape") }
+                        }
+                    }
+                    #else
+                    WelcomeView(model: model)
+                    #endif
+                }
             } else {
                 #if os(macOS)
                     NavigationSplitView {
@@ -70,9 +80,10 @@ struct ShellView: View {
             .frame(minWidth: 620, minHeight: 420).onReceive(
                 NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)
             ) { _ in model.checkConnection() }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in model.flushPosition() }
             .onChange(of: phase) { _, value in if value == .active { model.checkConnection() } }
             #else
-                .fullScreenCover(isPresented: Binding(get: { model.viewed != nil }, set: { if !$0 { model.viewed = nil } })) {
+                .fullScreenCover(isPresented: Binding(get: { model.viewed != nil }, set: { if !$0 { model.returnToGrid() } })) {
                     NavigationStack { PhoneViewer(model: model) }
                 }
                 .onChange(of: phase) { _, p in
@@ -230,6 +241,7 @@ private struct PhoneFolders: View {
                     ForEach(Shelf.allCases, id: \.self) { shelf in
                         Button { model.change(shelf); model.mobileTab = 0 } label: {
                             Label(shelf.title, systemImage: shelf.symbol)
+                                .accessibilityHint(shelf == .missing ? Shelf.missingHelp : "")
                         }
                     }
                 } header: { Text(cat.info.libraryName) }
@@ -273,7 +285,8 @@ struct ReviewPanel: View {
             Button("从当前位置开始整理") {
                 model.mobileTab = 0
                 model.reviewMode = true
-                if let a = model.media.first(where: { $0.id == model.selectedID }) ?? model.media.first {
+                if model.bookmark != nil { model.resumeBookmark() }
+                else if let a = model.media.first(where: { $0.id == model.selectedID }) ?? model.media.first {
                     model.view(a)
                 }
             }.disabled(model.media.isEmpty)
@@ -285,7 +298,10 @@ struct ReviewPanel: View {
                     Label(s.title, systemImage: s.symbol)
                 }
             }
-            Button("撤销上一次整理") { model.undo() }.disabled(!model.canEdit)
+            Button("撤销上一次整理") { model.undo() }.disabled(!model.canUndo).help(model.undoHelp)
+            #if os(iOS)
+            NavigationLink { PreferencesView(model: model) } label: { Label("设置", systemImage: "gearshape") }
+            #endif
         }.navigationTitle("整理")
     }
 }

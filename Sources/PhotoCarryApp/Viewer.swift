@@ -20,7 +20,12 @@ struct Viewer: View {
     let item: Asset
     let catalog: Catalog
     @ViewState private var photo: CGImage?
-    @ViewState private var player: AVPlayer?
+    @StateObject private var playback = MoviePlayback()
+    @AppStorage(ViewerDefaults.autoplay) private var autoplay = true
+    @AppStorage(ViewerDefaults.resumeVideo) private var rememberVideo = true
+    @AppStorage(ViewerDefaults.clickToMark) private var clickToMark = false
+    @Environment(\.scenePhase) private var scenePhase
+    @ViewState private var readyID: String?
     @ViewState private var videoDetails = [String]()
     @ViewState private var source: URL?
     @ViewState private var renderedID: String?
@@ -53,7 +58,7 @@ struct Viewer: View {
                             }.buttonStyle(.bordered)
                         }
                     }.padding(16).foregroundStyle(.white).environment(\.colorScheme, .dark)
-                } else if renderedID == item.id, let player, let active = player.currentItem, item.isVideo {
+                } else if renderedID == item.id, let player = playback.player, let active = player.currentItem, item.isVideo {
                     VideoPlayer(player: player).id(item.id)
                         .onReceive(active.publisher(for: \.status)) { status in
                             if status == .failed, model.viewed?.id == item.id {
@@ -68,6 +73,11 @@ struct Viewer: View {
                         }
                 } else if renderedID == item.id, let photo {
                     Image(decorative: photo, scale: 1).resizable().scaledToFit().scaleEffect(zoom).offset(pan)
+                        .contentShape(Rectangle())
+                        .gesture(TapGesture(count: 2).onEnded { toggleZoom() }
+                            .exclusively(before: TapGesture().onEnded {
+                                if clickToMark && readyID == item.id && zoom == 1 && item.review != "pending" { mark(.pending) }
+                            }))
                 } else {
                     VStack(spacing: 8) {
                         ProgressView().tint(.white)
@@ -87,14 +97,18 @@ struct Viewer: View {
                         }
                     }
             )
-            .onTapGesture(count: 2) {
-                if !item.isVideo {
-                    zoom = zoom == 1 ? 2 : 1
-                    pinchStart = zoom
-                    pan = .zero
-                    startPan = .zero
+            #if os(macOS)
+            .background {
+                PreviewScroll(id: item.id, enabled: zoom == 1 && quickLook == nil, video: item.isVideo) { action in
+                    guard model.viewed?.id == item.id else { return }
+                    switch action {
+                    case .grid: model.returnToGrid()
+                    case .previous: model.advance(-1)
+                    case .next: model.advance(1)
+                    }
                 }
             }
+            #endif
             Divider()
             if model.showInfo, renderedID == item.id {
                 VStack(alignment: .leading, spacing: 5) {
@@ -151,7 +165,7 @@ struct Viewer: View {
         #endif
         .toolbar {
             ToolbarItem(placement: .navigation) {
-                viewerButton("返回图库", "chevron.backward") { model.viewed = nil }
+                viewerButton("返回图库", "chevron.backward") { model.returnToGrid() }
             }
             ToolbarItemGroup(placement: .primaryAction) {
                 #if os(iOS)
@@ -172,15 +186,12 @@ struct Viewer: View {
         #endif
         .onAppear { focused = true }
         .onDisappear {
-            player?.pause()
-            player?.replaceCurrentItem(with: nil)
-            player = nil
+            playback.close()
             prefetch?.cancel()
         }
         .task(id: "\(item.id)-\(attempt)") {
-            player?.pause()
-            player?.replaceCurrentItem(with: nil)
-            player = nil
+            playback.close()
+            readyID = nil
             photo = Thumbnails.shared.cached(item, in: catalog)
             openedSize = nil
             source = nil
@@ -210,7 +221,10 @@ struct Viewer: View {
                         throw CarryError("系统找不到可播放的视频轨道。文件可能不完整，或使用了系统不支持的编码。")
                     }
                     guard !Task.isCancelled, model.viewed?.id == id else { return }
-                    player = AVPlayer(playerItem: AVPlayerItem(asset: movie))
+                    readyID = id
+                    await playback.open(movie, item: item, library: catalog.info.libraryId,
+                        autoplay: autoplay && scenePhase != .background, remember: rememberVideo)
+                    guard !Task.isCancelled, model.viewed?.id == id else { return }
                     let details = await Self.summary(for: movie, track: track)
                     guard !Task.isCancelled, model.viewed?.id == id else { return }
                     videoDetails = details
@@ -219,6 +233,7 @@ struct Viewer: View {
                     guard !Task.isCancelled, model.viewed?.id == id else { return }
                     guard let image else { throw CarryError("系统无法解码此图像。文件内容可能损坏，或编码不受支持。") }
                     photo = image
+                    readyID = id
                 }
                 if catalog.source.isCloud { _ = await Thumbnails.shared.image(item, in: catalog, openedByUser: true) }
             } catch {
@@ -240,6 +255,9 @@ struct Viewer: View {
                 }
             }
         }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { playback.player?.pause(); playback.save() }
+        }
         .task(id: model.showInfo ? item.id : nil) {
             companions = []
             guard model.showInfo else { return }
@@ -247,12 +265,13 @@ struct Viewer: View {
             if let resources = try? await offMain({ try catalog.resources(for: id) }),
                 !Task.isCancelled, model.viewed?.id == id { companions = resources }
         }
-        .onKeyPress { key in
+        .onKeyPress(phases: .down) { key in
             switch key.key {
-            case .escape: model.viewed = nil
+            case .escape: model.returnToGrid()
+            case .delete, .deleteForward: mark(.pending)
             case .leftArrow, .upArrow: model.advance(-1)
             case .rightArrow, .downArrow: model.advance(1)
-            case .space: if let p = player { if p.rate == 0 { p.play() } else { p.pause() } }
+            case .space: if let p = playback.player { if p.rate == 0 { p.play() } else { p.pause() } }
             case .return:
                 #if os(macOS)
                     NSApp.keyWindow?.toggleFullScreen(nil)
@@ -260,10 +279,11 @@ struct Viewer: View {
                     model.showInfo.toggle()
                 #endif
             default:
+                if key.modifiers.contains(.command) && key.characters.lowercased() != "z" { return .ignored }
                 switch key.characters.lowercased() {
-                case "d": model.mark(.pending)
-                case "k": model.mark(.keep)
-                case "f": model.mark(.favorite)
+                case "d": mark(.pending)
+                case "k": mark(.keep)
+                case "f": mark(.favorite)
                 case "i": model.showInfo.toggle()
                 case "z" where key.modifiers.contains(.command): model.undo()
                 default: return .ignored
@@ -271,6 +291,16 @@ struct Viewer: View {
             }
             return .handled
         }
+    }
+    private func mark(_ action: ReviewAction) {
+        guard renderedID == item.id, model.viewed?.id == item.id, !item.missing, readyID == item.id || problem != nil else { return }
+        model.mark(action)
+    }
+    private func toggleZoom() {
+        zoom = zoom == 1 ? 2 : 1
+        pinchStart = zoom
+        pan = .zero
+        startPan = .zero
     }
     private var previewPixels: Int {
         #if os(iOS)
@@ -327,7 +357,7 @@ struct Viewer: View {
                 #if os(iOS)
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 #endif
-                model.mark(y < 0 ? .pending : .keep)
+                mark(y < 0 ? .pending : .keep)
             }
         }
     }
@@ -337,7 +367,7 @@ struct Viewer: View {
                 model.advance(-1)
             } label: {
                 Image(systemName: "chevron.left").phoneTapTarget()
-            }.accessibilityLabel("上一项")
+            }.accessibilityLabel("上一项").help("上一项（←）")
             Text("\(model.offset+(model.media.firstIndex(where:{$0.id==item.id}) ?? 0)+1) / \(model.total)").font(
                 .caption.monospacedDigit()
             ).foregroundStyle(.secondary)
@@ -345,41 +375,41 @@ struct Viewer: View {
                 model.advance(1)
             } label: {
                 Image(systemName: "chevron.right").phoneTapTarget()
-            }.accessibilityLabel("下一项")
+            }.accessibilityLabel("下一项").help("下一项（→）")
         }
     }
     var actions: some View {
         HStack(spacing: 8) {
             Button {
-                model.mark(.favorite)
+                mark(.favorite)
             } label: {
                 Label("收藏", systemImage: item.favorite ? "heart.fill" : "heart").phoneTapTarget()
-            }.foregroundStyle(item.favorite ? Color.accentColor : Color.primary)
+            }.help("切换收藏（F）").foregroundStyle(item.favorite ? Color.accentColor : Color.primary)
             Button {
-                model.mark(.keep)
+                mark(.keep)
             } label: {
                 Label("保留", systemImage: item.review == "keep" ? "checkmark.circle.fill" : "checkmark.circle").phoneTapTarget()
-            }.foregroundStyle(item.review == "keep" ? Color.accentColor : Color.primary)
+            }.help("标为保留并看下一项（K）").foregroundStyle(item.review == "keep" ? Color.accentColor : Color.primary)
             if item.review == "pending" {
                 Button {
-                    model.mark(.restore)
+                    mark(.restore)
                 } label: {
                     Label("恢复标记", systemImage: "arrow.uturn.backward.circle").phoneTapTarget()
-                }
+                }.help("移出待删除清单")
             } else {
                 Button {
-                    model.mark(.pending)
+                    mark(.pending)
                 } label: {
                     Label("待删除", systemImage: "tray").phoneTapTarget()
-                }
+                }.help("标为待删除并看下一项（D 或 Delete）")
             }
-        }.disabled(!model.canEdit)
+        }.disabled(!model.canEdit || item.missing || (readyID != item.id && problem == nil))
     }
     var undo: some View {
         Button {
             model.undo()
         } label: {
             Label("撤销", systemImage: "arrow.uturn.backward").phoneTapTarget()
-        }.disabled(!model.canEdit)
+        }.help(model.undoHelp).accessibilityHint(model.undoHelp).disabled(!model.canUndo)
     }
 }

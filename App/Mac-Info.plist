@@ -4,7 +4,7 @@
 <key>CFBundleIdentifier</key><string>app.photocarry.portable</string>
 <key>CFBundleName</key><string>PhotoCarry</string><key>CFBundleDisplayName</key><string>PhotoCarry</string>
 <key>CFBundleExecutable</key><string>PhotoCarry</string><key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>7</string><key>CFBundleShortVersionString</key><string>0.5.0</string>
+<key>CFBundleVersion</key><string>8</string><key>CFBundleShortVersionString</key><string>0.6.0</string>
 <key>CFBundleIconFile</key><string>PhotoCarry.icns</string>
 <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
 <key>LSMinimumSystemVersion</key><string>27.2</string><key>NSHighResolutionCapable</key><true/>

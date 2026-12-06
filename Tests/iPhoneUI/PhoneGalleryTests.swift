@@ -51,6 +51,7 @@ final class PhoneGalleryTests: XCTestCase {
         print("REOPEN_HIT options=\(options.isHittable) photo=\(app.buttons["暮色灯塔.jpg"].isHittable) tabs=\(app.tabBars.buttons["整理"].isHittable)")
         attach(app, "重开后的文件夹")
         origin.withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
+        app.buttons["设置"].tap()
         let backup = app.buttons["备份索引与整理记录"]
         XCTAssertTrue(backup.waitForExistence(timeout: 8), app.debugDescription)
         backup.tap()

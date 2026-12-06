@@ -42,11 +42,12 @@
 
     private final class LocationCell: NSTableCellView {
         var section = false
+        var folder = false
         override var backgroundStyle: NSView.BackgroundStyle { didSet { updateColors() } }
         func updateColors() {
             let selected = backgroundStyle == .emphasized
             textField?.textColor = selected ? .alternateSelectedControlTextColor : (section ? .secondaryLabelColor : .labelColor)
-            imageView?.contentTintColor = selected ? .alternateSelectedControlTextColor : .secondaryLabelColor
+            imageView?.contentTintColor = selected ? .alternateSelectedControlTextColor : (folder ? .controlAccentColor : .secondaryLabelColor)
         }
     }
 
@@ -326,11 +327,13 @@
                 let groupRow = node === group
                 let symbol = node.shelf?.symbol ?? (groupRow ? "folder.fill" : node.path == nil ? "ellipsis" : "folder")
                 cell.imageView?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+                cell.folder = node.path != nil && !groupRow
                 cell.section = groupRow
                 cell.textField?.stringValue = node.title
                 cell.textField?.font = groupRow ? .preferredFont(forTextStyle: .subheadline) : .preferredFont(forTextStyle: .body)
                 cell.updateColors()
-                cell.toolTip = node.path?.isEmpty == false ? node.path : node.title
+                cell.toolTip = node.shelf == .missing ? Shelf.missingHelp : (node.path?.isEmpty == false ? node.path : node.title)
+                cell.setAccessibilityHelp(cell.toolTip)
                 cell.setAccessibilityLabel(node.title)
                 return cell
             }

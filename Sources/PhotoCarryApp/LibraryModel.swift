@@ -59,6 +59,11 @@ struct RecentLibrary: Codable, Identifiable {
     @Published var revision = 0
     @Published var showInfo = false
     @Published var reviewMode = false
+    @Published private(set) var bookmark: ReviewBookmark?
+    @Published private(set) var undoSteps = 0
+    @Published private var pendingEdits = 0
+    var canUndo: Bool { canEdit && (undoSteps > 0 || pendingEdits > 0) }
+    var undoHelp: String { "撤销上一次整理（⌘Z）。当前可撤销 " + String(undoSteps) + " 步，最多 20 步。" }
     @Published var pendingBytes: Int64 = 0
     @Published var mobileTab = 0
     @Published var findText = ""
@@ -80,11 +85,16 @@ struct RecentLibrary: Codable, Identifiable {
     private var queuedChanges = Set<String>()
     private var rescanAll = false
     private var savedLocations = [String: LocationPrefs]()
-    private var saveWriter: Task<Void, Never>?
+    private let locationWriter = DispatchQueue(label: "app.photocarry.browse-position", qos: .utility)
+    private var loadedLocation: String?
+    private func localPositionKey(_ cat: Catalog, _ scope: String) -> String {
+        "position." + cat.info.libraryId.uuidString + "." + scope
+    }
     private var locationKey: String { "scope." + (catalog?.info.libraryId.uuidString ?? "") }
     private var pauseKey: String { "paused." + (catalog?.info.libraryId.uuidString ?? "") }
     struct ScrollRequest: Equatable {
         let id: String
+        var revealOnly = false
         let token = UUID()
     }
     @Published private(set) var scrollRequest: ScrollRequest?
@@ -130,16 +140,19 @@ struct RecentLibrary: Codable, Identifiable {
         let token = UUID()
         openingToken = token
         opening = true
+        let edits = reviewTask
         Task {
+            await edits?.value
             do {
-                let (cat, work) = try await offMain {
+                let (cat, work, steps) = try await offMain {
                     if let expectedID { try Catalog.verifyLocation(url, id: expectedID, source: source ?? .portable) }
                     let cat = try Catalog.openSelected(url, access: access, source: source)
                     if let expectedID, cat.info.libraryId != expectedID { throw CarryError("硬盘已更换，请重新选择图库。") }
-                    return (cat, try cat.startupWork())
+                    return (cat, try cat.startupWork(), try cat.undoCount())
                 }
                 guard openingToken == token else { return }
                 catalog = cat
+                undoSteps = steps
                 opening = false
                 #if os(macOS)
                     if !cat.readOnly || cat.transient {
@@ -304,6 +317,8 @@ struct RecentLibrary: Codable, Identifiable {
         queuedChanges.removeAll()
         rescanAll = false
         savedLocations.removeAll()
+        undoSteps = 0
+        pendingEdits = 0
         readingMetadata = false
         paused = false
         loadingPage = false
@@ -315,6 +330,8 @@ struct RecentLibrary: Codable, Identifiable {
         resumeAfterCancellation = false
     }
     private func scopedReset() {
+        loadedLocation = nil
+        bookmark = nil
         topVisibleID = nil
         scrollRequest = nil
         pendingAnchor = nil
@@ -504,10 +521,16 @@ struct RecentLibrary: Codable, Identifiable {
             let prefs: LocationPrefs
             if let cached {
                 prefs = cached
+            } else if cat.readOnly, let data = UserDefaults.standard.data(forKey: localPositionKey(cat, key)),
+                let local = try? JSONDecoder().decode(LocationPrefs.self, from: data) {
+                prefs = local
             } else {
-                prefs = (try? await offMain { try cat.preferences(key) }) ?? LocationPrefs()
+                let writer = locationWriter
+                prefs = (try? await offMain { try writer.sync { try cat.preferences(key) } }) ?? LocationPrefs()
             }
             guard !Task.isCancelled, catalog === cat, selection.key == key else { return }
+            loadedLocation = key
+            bookmark = prefs.bookmark
             savedLocations[key] = prefs
             offset = prefs.offset
             selectedID = prefs.anchor
@@ -633,8 +656,58 @@ struct RecentLibrary: Codable, Identifiable {
     func view(_ asset: Asset) {
         viewed = asset
         selectedID = asset.id
+        if let i = media.firstIndex(where: { $0.id == asset.id }) {
+            bookmark = ReviewBookmark(item: asset, index: offset + i, scope: selection)
+        }
         persist()
     }
+    func returnToGrid() {
+        guard let viewed else { return }
+        self.viewed = nil
+        selectedID = viewed.id
+        scrollRequest = ScrollRequest(id: viewed.id, revealOnly: true)
+        persist()
+    }
+
+    func resumeBookmark() {
+        guard let cat = catalog, let bookmark else { return }
+        selection.search = bookmark.search
+        selection.month = bookmark.month
+        findText = selection.search
+        openPosition(bookmark.index, id: bookmark.id, scope: selection, cat: cat)
+    }
+
+    private func openPosition(_ index: Int, id: String? = nil, scope: Selection, cat: Catalog) {
+        let startingItem = viewed?.id
+        browseTask?.cancel()
+        let token = UUID()
+        queryToken = token
+        let limit = pageSize
+        loadingPage = true
+        browseTask = Task {
+            defer {
+                if queryToken == token { loadingPage = false; fetching = false }
+            }
+            do {
+                let (page, start, i, count) = try await offMain {
+                    let count = try cat.count(scope)
+                    let hint = max(0, index) / limit * limit
+                    let rank = try id.flatMap { try cat.position(id: $0, in: scope, nearPageAt: hint, pageSize: limit) }
+                    let i = max(0, min(rank ?? index, count - 1))
+                    let start = i / limit * limit
+                    return (try cat.page(scope, offset: start, limit: limit), start, i - start, count)
+                }
+                guard catalog === cat, queryToken == token, selection == scope, viewed?.id == startingItem else { return }
+                offset = start
+                total = count
+                countReady = true
+                display(page, scope: scope, offset: start)
+                if page.indices.contains(i) { view(page[i]) }
+                else { bookmark = nil; persist(now: true) }
+            } catch { if queryToken == token { self.error = error.localizedDescription } }
+        }
+    }
+
     func advance(_ step: Int) {
         guard let current = viewed, let i = media.firstIndex(where: { $0.id == current.id }) else { return }
         if media.indices.contains(i + step) { view(media[i + step]) } else { go(step, opening: true) }
@@ -654,6 +727,9 @@ struct RecentLibrary: Codable, Identifiable {
         queryToken = UUID()
         fetching = false
         loadingPage = false
+        let scope = selection
+        let rank = offset + i
+        let hasFollowing = rank + 1 < total
         let next = media.indices.contains(i + 1) ? media[i + 1] : nil
         let leaves =
             (selection.shelf == .pending && item.review != "pending")
@@ -668,53 +744,83 @@ struct RecentLibrary: Codable, Identifiable {
             view(item)
         } else if let next {
             view(next)
-        } else if offset + pageSize < total {
-            go(1, opening: true)
+        } else if hasFollowing {
+            viewed = nil
         } else {
+            bookmark = ReviewBookmark(item: item, index: rank, scope: scope, completed: true)
             viewed = nil
             selectedID = item.id
-            notice = "已整理至本页末尾"
+            notice = "已整理到最后一项"
+            persist(now: true)
         }
+        let crossPage = next == nil && hasFollowing && !(action == .favorite && !leaves)
+        pendingEdits += 1
         reviewTask = Task {
             await previous?.value
-            do { try await offMain { try cat.mark(before, action) } } catch {
+            defer { if catalog === cat { pendingEdits -= 1 } }
+            do {
+                let count = try await offMain { try cat.mark(before, action); return try cat.undoCount() }
+                guard catalog === cat else { return }
+                undoSteps = count
+            } catch {
                 if catalog === cat {
                     self.error = error.localizedDescription
                     reload()
                 }
+                return
             }
-            if catalog === cat, viewed == nil || leaves { reload() }
+            guard catalog === cat, selection == scope else { return }
+            if crossPage && viewed == nil { openPosition(leaves ? rank : rank + 1, scope: scope, cat: cat) }
+            else if viewed == nil || leaves { reload() }
         }
     }
+    func restorePending() {
+        guard let cat = catalog, canEdit else { return }
+        let previous = reviewTask
+        pendingEdits += 1
+        reviewTask = Task {
+            await previous?.value
+            defer { if catalog === cat { pendingEdits -= 1 } }
+            do {
+                let count = try await offMain { try cat.restorePending(); return try cat.undoCount() }
+                guard catalog === cat else { return }
+                undoSteps = count
+                notice = "已恢复全部标记"
+                reload()
+            } catch { if catalog === cat { self.error = error.localizedDescription } }
+        }
+    }
+
     func undo() {
         guard let cat = catalog, canEdit else { return }
         let previous = reviewTask
         reviewTask = Task {
             await previous?.value
             do {
-                guard let a = try await offMain({ try cat.undo().flatMap { try cat.asset(id: $0) } }), catalog === cat
-                else { return }
-                let s = selection
-                let limit = pageSize
+                let (asset, steps) = try await offMain { (try cat.undo().flatMap { try cat.asset(id: $0) }, try cat.undoCount()) }
+                guard catalog === cat else { return }
+                undoSteps = steps
+                guard let a = asset else { return }
+                let scope = selection
                 let hint = offset
-                if let pos = try await offMain({ try cat.position(id: a.id, in: s, nearPageAt: hint, pageSize: limit) }) {
-                    offset = pos / limit * limit
+                let limit = pageSize
+                let position = try await offMain { try cat.position(id: a.id, in: scope, nearPageAt: hint, pageSize: limit) }
+                guard catalog === cat, selection == scope else { return }
+                if let position {
+                    openPosition(position, scope: scope, cat: cat)
                 } else {
-                    selection = Selection()
-                    findText = ""
-                    if let pos = try await offMain({ try cat.position(id: a.id, in: Selection(), nearPageAt: hint, pageSize: limit) }) {
-                        offset = pos / limit * limit
-                    }
+                    // Keep the user's folder and filters when the restored item leaves this collection.
+                    viewed = nil
+                    reload()
                 }
-                reload()
-                view(a)
                 notice = "已撤销整理"
             } catch { if catalog === cat { self.error = error.localizedDescription } }
         }
     }
     func persist(now: Bool = false) {
-        guard let cat = catalog, !cat.readOnly else { return }
+        guard let cat = catalog, loadedLocation == selection.key else { return }
         var p = LocationPrefs()
+        p.bookmark = bookmark
         p.offset = offset
         p.anchor = selectedID
         p.firstVisible = topVisibleID
@@ -726,10 +832,10 @@ struct RecentLibrary: Codable, Identifiable {
         if savedLocations[key] == value { return }
         func enqueue() {
             savedLocations[key] = value
-            let prior = saveWriter
-            saveWriter = Task.detached(priority: .utility) {
-                await prior?.value
-                try? cat.save(value, scope: key)
+            if cat.readOnly {
+                UserDefaults.standard.set(try? JSONEncoder().encode(value), forKey: localPositionKey(cat, key))
+            } else {
+                locationWriter.async { try? cat.save(value, scope: key) }
             }
         }
         if now {
@@ -742,6 +848,11 @@ struct RecentLibrary: Codable, Identifiable {
             enqueue()
         }
     }
+    func flushPosition() {
+        persist(now: true)
+        locationWriter.sync {}
+    }
+
     func writeAction(_ message: String, afterScan: Bool = false, _ body: @escaping (Catalog) throws -> URL?) {
         guard let cat = catalog, canEdit else { return }
         let prior = reviewTask

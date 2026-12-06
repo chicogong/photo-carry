@@ -12,6 +12,7 @@ public enum Shelf: String, CaseIterable, Sendable, Codable {
         case .missing: return "原件缺失"
         }
     }
+    public static let missingHelp = "上次扫描时，在原路径找不到的已收录媒体会列在这里。接回硬盘或放回原件后，刷新索引即可重新核对。"
     public var symbol: String {
         switch self {
         case .all: return "square.grid.2x2"
@@ -77,8 +78,24 @@ public struct Resource: Codable, Sendable {
     public let role: String
     public var originalFilename: String? = nil
 }
+public struct ReviewBookmark: Codable, Sendable, Equatable {
+    public var id, name: String
+    public var index: Int
+    public var completed: Bool
+    public var search, month: String
+    public init(item: Asset, index: Int, scope: Selection, completed: Bool = false) {
+        id = item.id
+        name = item.name
+        self.index = index
+        self.completed = completed
+        search = scope.search
+        month = scope.month
+    }
+}
+
 public struct LocationPrefs: Codable, Sendable, Equatable {
     public var offset = 0
+    public var bookmark: ReviewBookmark?
     public var firstVisible: String?
     public var anchor: String?
     public var order = Order.newest
@@ -328,6 +345,23 @@ extension Catalog {
         ).first
         return (Int(r?[0].integer ?? 0), r?[1].integer ?? 0)
     }
+    public static let undoLimit = 20
+
+    public func undoCount() throws -> Int {
+        Int(try db.run("SELECT count(*) FROM (SELECT op FROM history GROUP BY op LIMIT ?)", [.int(Int64(Self.undoLimit))])[0][0].integer)
+    }
+
+    // One operation can span many rows, for example when restoring an entire list.
+    private func trimHistory() throws {
+        try db.run("""
+            DELETE FROM history WHERE seq < (
+                SELECT min(seq) FROM history WHERE op = (
+                    SELECT DISTINCT op FROM history ORDER BY seq DESC LIMIT 1 OFFSET ?
+                )
+            )
+            """, [.int(Int64(Self.undoLimit - 1))])
+    }
+
     public func mark(_ id: String, _ action: ReviewAction) throws {
         try requireWrite()
         try db.transaction {
@@ -354,6 +388,7 @@ extension Catalog {
                 [.text(op), .text(id), .int(item.favorite ? 1 : 0), .text(item.review)])
             try db.run(
                 "INSERT OR REPLACE INTO flags VALUES(?,?,?)", [.text(id), .int(newFavorite ? 1 : 0), .text(review)])
+            try trimHistory()
         }
         try refreshReviewFolders(assetID: id)
     }
@@ -364,12 +399,14 @@ extension Catalog {
                 "INSERT INTO history(op,id,favorite,review) SELECT ?,id,favorite,review FROM flags WHERE review='pending'",
                 [.text(UUID().uuidString)])
             try db.run("UPDATE flags SET review='' WHERE review='pending'")
+            try trimHistory()
         }
         try refreshReviewFolders()
     }
     @discardableResult public func undo() throws -> String? {
         try requireWrite()
         let restored: (id: String, single: Bool)? = try db.transaction {
+            try trimHistory() // Also limit history written by older versions.
             guard let row = try db.run("SELECT op,id FROM history ORDER BY seq DESC LIMIT 1").first else { return nil }
             try db.run("INSERT OR REPLACE INTO flags SELECT id,favorite,review FROM history WHERE op=?", [row[0]])
             try db.run("DELETE FROM history WHERE op=?", [row[0]])

@@ -221,7 +221,10 @@
                     let interaction = c.grid.interaction
                     DispatchQueue.main.async { [weak c] in
                         guard let c, c.grid.interaction == interaction, c.request == request, c.rows.indices.contains(i) else { return }
-                        c.grid.scrollToItems(at: [IndexPath(item: i, section: 0)], scrollPosition: .top)
+                        let index = IndexPath(item: i, section: 0)
+                        if request.revealOnly, let frame = c.layout.layoutAttributesForItem(at: index)?.frame,
+                            c.grid.visibleRect.contains(frame) { return }
+                        c.grid.scrollToItems(at: [index], scrollPosition: request.revealOnly ? .centeredVertically : .top)
                     }
                 }
             }

@@ -67,7 +67,8 @@ func catalogScale() throws {
         let id = String(format: "asset-%08d", i % 100)
         times.append(try elapsed { try catalog.mark(id, (i / 100).isMultiple(of: 2) ? .pending : .keep) })
     }
-    #expect(try catalog.db.run("SELECT count(*) FROM history")[0][0].integer == 10_000)
+    #expect(try catalog.undoCount() == Catalog.undoLimit)
+    #expect(try catalog.db.run("SELECT count(*) FROM history")[0][0].integer == Int64(Catalog.undoLimit))
     #expect(try catalog.integrity() == "ok")
     print(
         String(
