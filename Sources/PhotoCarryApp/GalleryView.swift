@@ -235,7 +235,8 @@ private struct PhoneGrid: View {
                                 ThumbnailCell(
                                     item: item, cat: cat, selected: item.id == model.selectedID,
                                     returnedFromPreview: cat.source.isCloud && model.viewed == nil && item.id == model.selectedID)
-                            }.buttonStyle(.plain).id(item.id).accessibilityLabel(item.name)
+                            }.buttonStyle(.plain).contentShape(Rectangle())
+                                .accessibilityElement(children: .ignore).accessibilityLabel(item.name).id(item.id)
                         }
                     }
                 }.scrollTargetLayout()
@@ -273,20 +274,14 @@ struct ThumbnailCell: View {
     @ViewState private var img: CGImage?
     var body: some View {
         Rectangle().fill(.quaternary).aspectRatio(1, contentMode: .fit).overlay {
-            GeometryReader { geo in
-                ZStack {
-                    if let img = img ?? Thumbnails.shared.cached(item, in: cat) {
-                        Image(decorative: img, scale: 1).resizable().scaledToFill().frame(
-                            width: geo.size.width, height: geo.size.height
-                        ).clipped()
-                    } else {
-                        VStack(spacing: 5) {
-                            Image(systemName: item.missing ? "externaldrive.badge.exclamationmark"
-                                : cat.source.isCloud ? "icloud" : (item.isVideo ? "film" : "photo"))
-                            if cat.source.isCloud { Text(item.name).font(.caption2).lineLimit(2).multilineTextAlignment(.center) }
-                        }.padding(5).foregroundStyle(.secondary)
-                    }
-                }.frame(width: geo.size.width, height: geo.size.height)
+            if let image = img ?? Thumbnails.shared.cached(item, in: cat).map(Self.square) {
+                Image(decorative: image, scale: 1).resizable()
+            } else {
+                VStack(spacing: 5) {
+                    Image(systemName: item.missing ? "externaldrive.badge.exclamationmark"
+                        : cat.source.isCloud ? "icloud" : (item.isVideo ? "film" : "photo"))
+                    if cat.source.isCloud { Text(item.name).font(.caption2).lineLimit(2).multilineTextAlignment(.center) }
+                }.padding(5).foregroundStyle(.secondary)
             }
         }.overlay(alignment: .bottomLeading) {
             HStack(spacing: 4) {
@@ -299,14 +294,23 @@ struct ThumbnailCell: View {
         }.clipped().overlay {
             if selected { Rectangle().strokeBorder(.tint, lineWidth: 3) }
         }.task(id: "\(item.id)-\(item.modified)-\(returnedFromPreview)") {
-            img = Thumbnails.shared.cached(item, in: cat)
+            img = Thumbnails.shared.cached(item, in: cat).map(Self.square)
             guard img == nil else { return }
             if item.isVideo || item.size > 24 * 1024 * 1024 {
                 try? await Task.sleep(for: .milliseconds(100))
                 guard !Task.isCancelled else { return }
             }
             let image = await Thumbnails.shared.image(item, in: cat)
-            if !Task.isCancelled { img = image }
+            if !Task.isCancelled { img = image.map(Self.square) }
         }
     }
+    // Crop the bitmap, so the thumbnail, pointer hit region and accessibility frame agree.
+    // CGImage keeps a subimage of the decoded thumbnail without resampling the original.
+    private static func square(_ image: CGImage) -> CGImage {
+        let side = min(image.width, image.height)
+        guard image.width != image.height else { return image }
+        return image.cropping(to: CGRect(x: (image.width - side) / 2, y: (image.height - side) / 2,
+            width: side, height: side)) ?? image
+    }
+
 }
