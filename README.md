@@ -1,50 +1,36 @@
+<p align="center"><a href="App/Artwork/Logo.png"><img src="App/Brand.png" alt="PhotoCarry 应用图标" width="112" height="112"></a></p>
+
 # PhotoCarry · 随身硬盘相册
 
-PhotoCarry 0.4.0 可以在 Mac 和 iPhone 上浏览普通目录中的照片与视频。硬盘图库的索引、缩略图、收藏、待删除标记和迁移映射都保存在所选图库根目录的 `.photocarry/`。同一块硬盘接到另一台设备后，重新授权该目录即可读取同一份图库。
+把硬盘插到 Mac 或 iPhone，直接浏览文件夹里的照片和视频。收藏、整理和上次浏览的位置可以随硬盘携带。iPhone 也能从 iCloud 云盘打开图库。
 
-![PhotoCarry 中的示例图库](Docs/图库预览.jpg)
+[下载最新版](https://github.com/chicogong/photo-carry/releases/latest) · [iPhone 安装](#在-iphone-上安装) · [性能与实测](Docs/验证.md)
 
-Mac 版使用系统侧栏、工具栏和搜索框。单击目录行会选中并展开，点三角可收起。在 Finder 中打开当前目录，也可以从预览直接定位原件。拖入一个目录即可切换图库。从网格向 Finder 拖出缩略图使用复制操作。
+![Mac 上的 PhotoCarry 示例图库](Docs/图库预览.jpg)
 
-## 随硬盘携带
+## 选择图库
 
-把 `PhotoCarry.app` 放在已经建立索引的图库根目录，与隐藏的 `.photocarry/` 同级。接到另一台搭载 macOS 14 或更新版本的 Mac 后，双击硬盘里的 App，它会按当前挂载位置识别旁边的图库。第一次使用时，按系统提示允许访问移动硬盘。如果系统要求重新选择位置，点「打开图库」并选这个根目录。这个应用包同时包含 Apple Silicon 和 Intel 可执行文件。
-
-本地构建使用临时签名。其他 Mac 的首次启动受该机的安全设置影响。[Apple 的 Mac 应用打开说明](https://support.apple.com/zh-cn/102445)
-
-只想查看已有图库时，也可以从终端以只读模式打开。下例适用于名为 T7 的卷。
-
-```sh
-open -n "/Volumes/T7/PhotoCarry.app" --args --read-only
-```
-
-## 在 iPhone 上使用
-
-手机端要求 iOS 17 或更新版本。在已登录 Apple 开发账户的 Xcode 中打开 `PhotoCarry.xcodeproj`，选择 PhotoCarry 和自己的 iPhone，在 Signing & Capabilities 中选择团队，然后运行。首次配对按 Xcode 提示在手机上确认信任和开发者模式。完成配对后可用同一 Wi-Fi 安装更新。登录签名账户后也可运行 `Scripts/install-iphone.sh 开发团队ID`。脚本会识别已配对的 iPhone，签名、安装并启动应用。连接多部时可在命令末尾加手机 UDID。随版本提供的 `PhotoCarry-unsigned.ipa` 是供签名的设备构建。[Apple 真机运行说明](https://developer.apple.com/documentation/xcode/running-your-app-on-simulated-or-physical-devices)
-
-| 图库位置 | 打开方式 | 索引和整理记录 |
+| 在哪里使用 | 如何打开 | 整理记录 |
 | --- | --- | --- |
-| T7 等移动硬盘 | 接到 iPhone，在「文件 → 浏览」确认磁盘出现，再从 PhotoCarry 的「打开硬盘或本机文件夹」选择与 Mac 相同的图库根目录 | 共用盘上的 `.photocarry`。可写时收藏、待删除和撤销都会随盘携带。已有只读图库也能浏览 |
-| iCloud 云盘 | 点「打开 iCloud 云盘文件夹」，在系统选择器中进入「浏览 → iCloud 云盘」并选择照片所在文件夹 | 按目录在本机保存索引、缩略图和收藏。首次扫描登记文件名和目录。在线原件在点开时按项获取，退出后可从最近图库继续 |
+| Mac，Apple 芯片，macOS 27.2 起 | 解压 Mac 安装包并打开 PhotoCarry，拖入文件夹或点「打开图库」。也可以把 App 放在已建立索引的硬盘根目录，换 Mac 后直接双击 | 保存在图库根目录的 `.photocarry/` |
+| iPhone，iOS 27.2 起，外接硬盘 | 连接硬盘，点「打开硬盘或本机文件夹」，在系统「文件」选择器中选与 Mac 相同的目录 | 共用硬盘上的索引和标记。只读卷可以浏览 |
+| iPhone，iCloud 云盘 | 点「打开 iCloud 云盘文件夹」，选择云盘内的照片目录 | 索引和标记保存在当前设备。浏览时登记文件和目录，打开单项时按需读取原件 |
 
-云端网格优先使用已缓存的缩略图和系统确认已下载的文件。在线项目显示文件名和云朵，点开可查看或重试。首次查看较大的在线视频需要等系统准备好该文件。云端视图的时间线起初使用文件修改时间。相册迁移适用于可写的本机或硬盘图库。
+第一次接入新硬盘时，PhotoCarry 边登记边显示媒体。再次打开读取已有索引和缩略图，继续上次的文件夹。Mac 侧栏单击选中并展开目录，展开箭头可单独收起。工具栏可以搜索、筛月份、改变缩略图大小或在 Finder 中定位当前目录。把缩略图拖到 Finder 可以复制原件。
 
-手机端每页读取 120 项，按需解码可见缩略图，预览图最长边为 2,048 像素。收藏与待删除共用 Mac 的整理记录格式。导出清单或备份索引后，点底栏的分享按钮可存入「文件」。
+视频使用系统播放器。文件大小在打开时显示，时长和分辨率随轨道读取完成补齐。PNG、JPEG、HEIF 和 RAW 依赖系统图像解码器，视频能否播放取决于其中的音视频轨道及编码。[Mac 视频预览](Docs/视频预览.jpg)
 
-在 Mac 上只读打开 T7 的 106,191 项索引，连续 12 次打开并取首页的中位耗时为 7.5 毫秒。在本地测试目录，登记 4,000 个模拟 iCloud 占位文件耗时 0.48 秒，再次打开并取首页耗时 1.94 毫秒。这些数字测量索引操作。手机的下载速度取决于网络、文件大小和文件提供方。[iPhone 自动构建和模拟器记录](https://github.com/chicogong/photo-carry/actions/workflows/iphone.yml)
+<p align="center"><img src="Docs/iPhone图库.jpg" alt="iPhone 的双列图库" width="245">&nbsp;&nbsp;<img src="Docs/iPhone视频.jpg" alt="iPhone 上的系统视频播放器和文件信息" width="245"></p>
 
-外接硬盘需使用 iPhone 支持的数据线或转接器。供电不足时可使用带供电的集线器。T7 的 exFAT 是 iPhone 可识别的格式。[Apple 外接存储说明](https://support.apple.com/en-ca/guide/iphone/iph95baac91f/27/ios/27)
+## 在 iPhone 上安装
 
-## 在 Mac 上试用
+1. 在另一台 Mac 上下载本次 Release 的源码并解压。查看或下载源码只需要浏览器。
+2. 用 **Xcode 27.2 或更新版本**打开 `PhotoCarry.xcodeproj`，选择 **PhotoCarry** 方案，在 **Signing & Capabilities** 选择自己的 Team。如果标识已被占用，改为自己的 Bundle Identifier。
+3. 选择已信任并配对的 iPhone 作为运行目标，按 **⌘R**。首次配对按系统提示开启开发者模式。已配对后可通过同一 Wi-Fi 安装。Release 附带的 `iPhone-unsigned.ipa` 供自行签名。
 
-1. 打开交付包中的 **PhotoCarry.app**。Mac 版面向 macOS 14 或更新版本，包含 Apple Silicon 与 Intel 两种架构。本次用 Apple Silicon 实测，构建使用本地临时签名。
-2. 点击 **浏览示例**，可以用六张示例图片和一段短片体验浏览、整理和撤销。示例仅在首次选择时复制到本机的 Application Support。
-3. 点击 **打开图库**，选择外置盘根目录或普通照片目录。再次使用时，从 **最近图库** 打开同一目录。应用会恢复上次的文件夹和分页位置。选择整个盘和选择盘中的子目录，会得到不同的图库。
-4. 左侧打开目录、收藏或待删除，右上角的图库选项可以调整排序、缩略图大小、刷新索引、备份、导出清单和发起迁移。网格每页最多 120 项，时间线可以直接跳到月份。
-5. 第一次打开时，文件先分批进入网格，拍摄时间、地点和 Live Photo 配对随后补齐。点击文件夹会优先登记该目录。底部可以暂停或继续，已有照片可以照常浏览。
-6. 从旧版升级，请退出旧版后打开新版，选择同一个图库根目录。新版会读取旧索引并续上中断的队列。已完成的图库直接打开。离线期间改过深层目录时，可进入该目录核对，或选择 **刷新索引**。用完后通过 **切换图库 → 关闭图库** 关闭，再从系统推出硬盘。
+也可在已配置签名的 Mac 上运行 `Scripts/install-iphone.sh 开发团队ID [手机UDID]`。硬盘需要出现在「文件 → 浏览 → 位置」中，连接线须支持数据传输。[Apple 真机运行说明](https://developer.apple.com/documentation/xcode/running-your-app-on-simulated-or-physical-devices) · [iPhone 外接存储](https://support.apple.com/guide/iphone/iph95baac91f/ios)
 
-打开快捷聚合目录时，PhotoCarry 在后台读取当前目录树的文件链接，显示指向本图库已收录原件的项目，并沿用原件的收藏状态。目录链接、越过图库根目录的链接和失效链接会跳过。可写图库按目录修改时间缓存结果。PNG 按实际文件内容解码。打开视频时，文件名下方直接显示索引中的大小，播放器准备好后补充时长和按拍摄方向计算的分辨率。预览失败时可以使用系统快速查看或在 Finder 中定位原件。
+Mac 包使用本地临时签名。另一台 Mac 可能要求确认开发者和移动卷访问权限。只读查看已索引的 T7，可以运行 `open -n "/Volumes/T7/PhotoCarry.app" --args --read-only`。[Apple 的首次打开说明](https://support.apple.com/zh-cn/102445)
 
 ## 整理一张照片
 
@@ -103,12 +89,16 @@ tool="/Applications/PhotoCarry.app/Contents/Helpers/photocarry"
 
 列表和迁移预演输出 JSON。预演输出完整计数及最多 24 个示例，完整资产关系可用 `manifest export` 导出。查询与预演使用只读连接。实际 Apple 相册迁移在应用内由用户确认。
 
-## 源码与构建
+## 工程与验证
 
-- Xcode 用户可打开 **PhotoCarry.xcodeproj**，选择 **PhotoCarry** 方案及 Mac、iPhone 或 iPad 目的地。手机工程最低 iOS / iPadOS 17，安装到个人设备时，在 Signing & Capabilities 选择自己的开发团队。运行 `Scripts/build-iphone.sh` 可生成设备版 IPA。运行 `Scripts/test-iphone.sh` 可在独立 iPhone 模拟器上验证文件夹选择、预览、收藏和最近图库。
-- Mac 使用 Swift、SwiftUI、AppKit、SQLite、ImageIO、AVFoundation、AVKit、PhotoKit 和 FSEvents。项目直接调用系统 SQLite，无第三方包下载。Swift Package 支持构建共享核心、Mac 可执行文件和 CLI。
-- 在本目录运行 `Scripts/build-mac.sh` 生成当前机器架构的 `dist/PhotoCarry.app`。运行 `PHOTOCARRY_UNIVERSAL=1 Scripts/build-mac.sh /新的输出目录` 可以生成双架构应用。构建和测试请使用带 Swift 6 的开发工具。
-- 运行 `Scripts/check-ui.sh` 在原生窗口验证视频播放、文件夹点击和整理操作。运行 `Scripts/test-mac.sh` 做核心功能回归。设置 `PHOTOCARRY_BENCHMARK=1` 后运行 `Scripts/test-mac.sh -c release --filter catalogScale`，可以复现百万条索引测试。50 GiB 稀疏视频夹具需在支持稀疏文件的 APFS 测试目录中显式启用。
+Mac 与 iPhone 共用 PhotoCore 的 SQLite 索引、增量扫描、资源配对、缩略图、整理和迁移逻辑。Mac 使用 AppKit 目录树和复用网格。两端共用 SwiftUI 缩略图、原生工具栏和 AVKit 播放器。
 
-本版的硬盘启动、视频信息和撤销耗时见 [0.3.1 实测记录](Docs/0.3.1-便携与预览实测.md)。[T7 快捷目录与 PNG 抽查](Docs/0.3.0-实测记录.md) · [续扫基准](Docs/0.2.0-实测记录.md) · [原始实施计划](Docs/实施计划与验收.md) · [示例素材与图标](Docs/视觉素材.md)
+| 任务 | 命令 |
+| --- | --- |
+| 构建 Mac 应用 | `Scripts/build-mac.sh` |
+| 在 Mac 上回归核心逻辑 | `Scripts/test-mac.sh` |
+| 验证 Mac 原生点击、预览、扫描与撤销 | `Scripts/check-ui.sh` |
+| 百万条索引基准 | `PHOTOCARRY_BENCHMARK=1 Scripts/test-mac.sh -c release --filter catalogScale` |
+| 构建 iPhone 设备包、运行模拟器用例 | `Scripts/build-iphone.sh`、`Scripts/test-iphone.sh` |
 
+[版本与安装包](https://github.com/chicogong/photo-carry/releases) · [iPhone 自动测试](https://github.com/chicogong/photo-carry/actions/workflows/iphone.yml) · [图标与示例素材](Docs/视觉素材.md)
