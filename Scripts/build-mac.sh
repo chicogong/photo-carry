@@ -9,7 +9,7 @@ if [[ -e "$destination/PhotoCarry.app" ]]; then
     exit 2
 fi
 args=(--package-path "$project_dir" --scratch-path "$scratch" -c release)
-if [[ "${PHOTOCARRY_UNIVERSAL:-0}" == 1 ]]; then args+=(--arch arm64 --arch x86_64); fi
+args+=(--arch arm64)
 swift build "${args[@]}"
 binaries="$(swift build "${args[@]}" --show-bin-path)"
 temp_bundle="$(mktemp -d "$destination/.photocarry-build.XXXXXX")"

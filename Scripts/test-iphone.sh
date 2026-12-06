@@ -8,12 +8,11 @@ match=$(xcrun simctl list devices available -j | python3 -c '
 import json, sys
 choices = []
 for runtime, devices in json.load(sys.stdin)["devices"].items():
-    if ".iOS-" not in runtime: continue
-    version = tuple(map(int, runtime.rsplit("iOS-", 1)[1].split("-")))
+    if not runtime.endswith(".iOS-27-2"): continue
     for d in devices:
         kind = d.get("deviceTypeIdentifier", "")
         if "SimDeviceType.iPhone-" in kind and d.get("isAvailable"):
-            choices.append((version, kind, runtime))
+            choices.append((kind.endswith("-Pro") and "Max" not in kind, kind, runtime))
 if not choices: sys.exit("没有可用的 iPhone 模拟器运行时")
 _, kind, runtime = max(choices)
 print(kind, runtime)')

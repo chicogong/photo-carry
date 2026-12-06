@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "PhotoCarry",
-    platforms: [.macOS(.v14), .iOS(.v17)],
+    platforms: [.macOS("27.2"), .iOS("27.2")],
     products: [
         .library(name: "PhotoCore", targets: ["PhotoCore"]),
         .executable(name: "PhotoCarryDesktop", targets: ["PhotoCarryApp"]),

@@ -4,10 +4,10 @@
 <key>CFBundleIdentifier</key><string>app.photocarry.portable</string>
 <key>CFBundleName</key><string>PhotoCarry</string><key>CFBundleDisplayName</key><string>PhotoCarry</string>
 <key>CFBundleExecutable</key><string>PhotoCarry</string><key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>6</string><key>CFBundleShortVersionString</key><string>0.4.0</string>
+<key>CFBundleVersion</key><string>7</string><key>CFBundleShortVersionString</key><string>0.5.0</string>
 <key>CFBundleIconFile</key><string>PhotoCarry.icns</string>
 <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
-<key>LSMinimumSystemVersion</key><string>14.0</string><key>NSHighResolutionCapable</key><true/>
+<key>LSMinimumSystemVersion</key><string>27.2</string><key>NSHighResolutionCapable</key><true/>
 <key>NSPhotoLibraryUsageDescription</key><string>按你的选择读取相簿、层级和原始媒体，以便与硬盘互相迁移。</string>
 <key>NSPhotoLibraryAddUsageDescription</key><string>将确认导入的硬盘照片和视频复制到所选相簿。</string>
 <key>LSApplicationCategoryType</key><string>public.app-category.photography</string>
