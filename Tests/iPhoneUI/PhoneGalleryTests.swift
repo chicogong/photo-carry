@@ -36,8 +36,17 @@ final class PhoneGalleryTests: XCTestCase {
         XCTAssertTrue(recent.waitForExistence(timeout: 8))
         recent.tap()
         XCTAssertTrue(app.buttons["暮色灯塔.jpg"].waitForExistence(timeout: 12))
-        app.buttons["图库选项"].tap()
-        app.buttons["备份索引与整理记录"].tap()
+        let options = app.buttons["图库选项"]
+        XCTAssertTrue(options.exists)
+        // Tap where the control is actually drawn after reconstructing the library view.
+        let frame = options.frame
+        let origin = app.coordinate(withNormalizedOffset: .zero)
+        print("REOPEN_HIT options=\(options.isHittable) photo=\(app.buttons["暮色灯塔.jpg"].isHittable) tabs=\(app.tabBars.buttons["整理"].isHittable)")
+        attach(app, "重开后的文件夹")
+        origin.withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
+        let backup = app.buttons["备份索引与整理记录"]
+        XCTAssertTrue(backup.waitForExistence(timeout: 8), app.debugDescription)
+        backup.tap()
         XCTAssertTrue(app.buttons["share-export"].waitForExistence(timeout: 10))
     }
 

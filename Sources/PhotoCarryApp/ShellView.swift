@@ -42,8 +42,6 @@ struct ShellView: View {
                         NavigationStack { ReviewPanel(model: model) }.tag(2).tabItem {
                             Label("整理", systemImage: "checklist")
                         }
-                    }.fullScreenCover(isPresented: Binding(get: { model.viewed != nil }, set: { if !$0 { model.viewed = nil } })) {
-                        PhoneViewer(model: model)
                     }
                 #endif
             }
@@ -67,6 +65,9 @@ struct ShellView: View {
             ) { _ in model.checkConnection() }
             .onChange(of: phase) { _, value in if value == .active { model.checkConnection() } }
             #else
+                .fullScreenCover(isPresented: Binding(get: { model.viewed != nil }, set: { if !$0 { model.viewed = nil } })) {
+                    PhoneViewer(model: model)
+                }
                 .onChange(of: phase) { _, p in
                     if p == .active { model.checkConnection(resume: true) }
                     if p == .background { model.enterBackground() }

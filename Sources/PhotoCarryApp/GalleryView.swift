@@ -203,54 +203,70 @@ struct GalleryView: View {
         showTimeline = false
         model.reload()
     }
-    var options: some View {
-        Menu {
-            Picker(
-                "排序",
-                selection: Binding(
-                    get: { model.selection.order },
-                    set: {
-                        model.selection.order = $0
-                        model.offset = 0
-                        model.reload()
-                        model.persist()
-                    })
-            ) { ForEach(Order.allCases, id: \.self) { Text($0.title).tag($0) } }
-            Menu("缩略图大小") {
-                ForEach([90, 140, 195, 245], id: \.self) { n in
-                    Button("\(n) 点") {
-                        model.density = Double(n)
-                        model.persist()
-                    }
+    private var optionsLabel: some View {
+        Label("图库选项", systemImage: "slider.horizontal.3").labelStyle(.iconOnly).phoneTapTarget()
+    }
+
+    @ViewBuilder private var options: some View {
+        #if os(iOS)
+        NavigationLink {
+            Form {
+                optionItems
+                if let url = model.lastExport {
+                    ShareLink(item: url) { Label("分享或存储导出文件", systemImage: "square.and.arrow.up") }
+                        .accessibilityIdentifier("share-export")
+                }
+            }.navigationTitle("图库选项")
+        } label: { optionsLabel }
+        #else
+        Menu { optionItems } label: { optionsLabel }
+        #endif
+    }
+
+    @ViewBuilder private var optionItems: some View {
+        Picker(
+            "排序",
+            selection: Binding(
+                get: { model.selection.order },
+                set: {
+                    model.selection.order = $0
+                    model.offset = 0
+                    model.reload()
+                    model.persist()
+                })
+        ) { ForEach(Order.allCases, id: \.self) { Text($0.title).tag($0) } }
+        Menu("缩略图大小") {
+            ForEach([90, 140, 195, 245], id: \.self) { n in
+                Button("\(n) 点") {
+                    model.density = Double(n)
+                    model.persist()
                 }
             }
-            Divider()
-            Button("刷新索引") { model.startScan() }.disabled(
-                model.scanning || model.migrating || model.catalog?.readOnly == true && model.catalog?.transient != true
-            )
-            Button(model.catalog?.source.isCloud == true ? "重建云端文件目录" : "重新读取全部媒体元数据") { model.startScan(rebuild: true) }.disabled(model.scanning || !model.canEdit)
-            if model.catalog?.source.isCloud != true {
-                Button("Apple 相册迁移…") {
-                    model.report = nil
-                    model.transferSheet = true
-                }.disabled(!model.canEdit)
-            }
-            Button("导出关系清单") {
-                model.writeAction("已保存 ", afterScan: true) { try $0.exportManifest() }
-            }.disabled(!model.canEdit)
-            Button("备份索引与整理记录") { model.writeAction("已备份至 backups/") { try $0.backup() } }
-                .disabled(!model.canEdit)
-            #if os(macOS)
-                Button("在 Finder 中打开图库根目录") { model.showFolder(nil) }
-                Button("在 Finder 中显示管理目录") {
-                    if let root = model.catalog?.root {
-                        NSWorkspace.shared.open(root.appendingPathComponent(".photocarry"))
-                    }
-                }
-            #endif
-        } label: {
-            Label("图库选项", systemImage: "slider.horizontal.3").labelStyle(.iconOnly).phoneTapTarget()
         }
+        Divider()
+        Button("刷新索引") { model.startScan() }.disabled(
+            model.scanning || model.migrating || model.catalog?.readOnly == true && model.catalog?.transient != true
+        )
+        Button(model.catalog?.source.isCloud == true ? "重建云端文件目录" : "重新读取全部媒体元数据") { model.startScan(rebuild: true) }.disabled(model.scanning || !model.canEdit)
+        if model.catalog?.source.isCloud != true {
+            Button("Apple 相册迁移…") {
+                model.report = nil
+                model.transferSheet = true
+            }.disabled(!model.canEdit)
+        }
+        Button("导出关系清单") {
+            model.writeAction("已保存 ", afterScan: true) { try $0.exportManifest() }
+        }.disabled(!model.canEdit)
+        Button("备份索引与整理记录") { model.writeAction("已备份至 backups/") { try $0.backup() } }
+            .disabled(!model.canEdit)
+        #if os(macOS)
+            Button("在 Finder 中打开图库根目录") { model.showFolder(nil) }
+            Button("在 Finder 中显示管理目录") {
+                if let root = model.catalog?.root {
+                    NSWorkspace.shared.open(root.appendingPathComponent(".photocarry"))
+                }
+            }
+        #endif
     }
 }
 #if !os(macOS)
