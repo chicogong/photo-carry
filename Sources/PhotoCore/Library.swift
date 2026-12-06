@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -77,8 +78,30 @@ public enum Disk {
     }
 }
 
+public enum FolderSource: String, Codable, Sendable {
+    case portable, iCloudDrive
+
+    public var isCloud: Bool { self == .iCloudDrive }
+
+    static func detected(at url: URL) -> Self {
+        if Disk.fm.isUbiquitousItem(at: url) { return .iCloudDrive }
+        return url.pathComponents.contains("com~apple~CloudDocs") ? .iCloudDrive : .portable
+    }
+
+    func indexRoot(for folder: URL, cacheDirectory: URL?, create: Bool) throws -> URL {
+        guard isCloud else { return folder }
+        let base = try cacheDirectory ?? Disk.fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
+            appropriateFor: nil, create: create).appendingPathComponent("PhotoCarry/CloudLibraries")
+        let key = SHA256.hash(data: Data(folder.standardizedFileURL.path.utf8)).map { String(format: "%02x", $0) }.joined()
+        let location = base.appendingPathComponent(key, isDirectory: true)
+        if create { try Disk.fm.createDirectory(at: location, withIntermediateDirectories: true) }
+        return location
+    }
+}
+
 public final class Catalog: @unchecked Sendable {
     public let root: URL
+    public let source: FolderSource
     public let info: LibraryInfo
     public let readOnly: Bool
     public let transient: Bool
@@ -91,23 +114,29 @@ public final class Catalog: @unchecked Sendable {
     private let scoped: Bool
     public enum Access { case openOrCreate, existing, existingReadOnly }
 
-    public init(root selected: URL, access: Access = .openOrCreate) throws {
-        scopedURL = selected
-        scoped = selected.startAccessingSecurityScopedResource()
+    public convenience init(root selected: URL, access: Access = .openOrCreate, source: FolderSource = .portable,
+        cacheDirectory: URL? = nil) throws {
+        try self.init(root: selected, grant: selected, access: access, source: source, cacheDirectory: cacheDirectory)
+    }
+    private init(root selected: URL, grant: URL, access: Access, source: FolderSource, cacheDirectory: URL?) throws {
+        self.source = source
+        scopedURL = grant
+        scoped = grant.startAccessingSecurityScopedResource()
         root = selected.resolvingSymlinksInPath().standardizedFileURL
-        management = root.appendingPathComponent(".photocarry", isDirectory: true)
         var completed = false
         let scopeStarted = scoped
-        defer { if !completed && scopeStarted { selected.stopAccessingSecurityScopedResource() } }
+        defer { if !completed && scopeStarted { grant.stopAccessingSecurityScopedResource() } }
         try Disk.directory(root)
         guard !Disk.isPackage(root.lastPathComponent),
             !root.pathComponents.contains(where: { $0.lowercased() == ".photocarry" || Disk.isPackage($0) })
         else { throw CarryError("请选择普通照片目录。") }
+        let indexRoot = try source.indexRoot(for: root, cacheDirectory: cacheDirectory, create: access == .openOrCreate)
+        management = indexRoot.appendingPathComponent(".photocarry", isDirectory: true)
         let marker = management.appendingPathComponent("library.json")
         let dbURL = management.appendingPathComponent("catalog.sqlite")
         let fm = Disk.fm
         if try Disk.node(management) != nil {
-            let found = try Self.libraryInfo(at: root)
+            let found = try Self.libraryInfo(at: indexRoot)
             info = found
             for file in ["catalog.sqlite", "catalog.sqlite-journal", "catalog.sqlite-wal", "catalog.sqlite-shm"] {
                 try Disk.regular(management.appendingPathComponent(file), managed: true)
@@ -130,7 +159,7 @@ public final class Catalog: @unchecked Sendable {
         } else {
             guard access == .openOrCreate else { throw CarryError("此目录尚未建立 PhotoCarry 索引。") }
             info = LibraryInfo(schemaVersion: 1, libraryId: UUID(), libraryName: root.lastPathComponent)
-            readOnly = !fm.isWritableFile(atPath: root.path)
+            readOnly = !fm.isWritableFile(atPath: indexRoot.path)
             transient = readOnly
             if transient {
                 db = try Database(":memory:")
@@ -183,32 +212,33 @@ public final class Catalog: @unchecked Sendable {
             try db.run("INSERT INTO settings VALUES('libraryId',?)", [.text(info.libraryId.uuidString)])
         }
     }
-    public static func openSelected(_ url: URL, access: Access = .openOrCreate) throws -> Catalog {
+    public static func openSelected(_ url: URL, access: Access = .openOrCreate, source requested: FolderSource? = nil) throws -> Catalog {
         #if os(iOS)
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let source = requested == .iCloudDrive ? FolderSource.iCloudDrive : FolderSource.detected(at: url)
             var outcome: Result<Catalog, Error>?
             var providerError: NSError?
-            if access != .existingReadOnly, FileManager.default.isWritableFile(atPath: url.path) {
-                NSFileCoordinator().coordinate(writingItemAt: url, options: .forMerging, error: &providerError) {
-                    coordinated in outcome = Result { try Catalog(root: coordinated, access: access) }
-                }
+            let openFolder: (URL) -> Void = { coordinated in
+                outcome = Result { try Catalog(root: coordinated, grant: url, access: access, source: source, cacheDirectory: nil) }
+            }
+            let coordinator = NSFileCoordinator()
+            if !source.isCloud, access != .existingReadOnly, Disk.fm.isWritableFile(atPath: url.path) {
+                coordinator.coordinate(writingItemAt: url, options: .forMerging, error: &providerError, byAccessor: openFolder)
             } else {
-                NSFileCoordinator().coordinate(readingItemAt: url, options: .withoutChanges, error: &providerError) {
-                    coordinated in outcome = Result { try Catalog(root: coordinated, access: access) }
-                }
+                coordinator.coordinate(readingItemAt: url, options: .immediatelyAvailableMetadataOnly, error: &providerError, byAccessor: openFolder)
             }
             if let providerError { throw providerError }
             guard let outcome else { throw CarryError("文件提供方未返回可用目录。") }
             return try outcome.get()
         #else
-            return try Catalog(root: url, access: access)
+            return try Catalog(root: url, access: access, source: requested ?? .portable)
         #endif
     }
     public func checkConnection() throws {
         try Disk.directory(root)
         if transient { return }
-        guard (try? Self.libraryInfo(at: root))?.libraryId == info.libraryId else {
+        guard (try? Self.libraryInfo(at: management.deletingLastPathComponent()))?.libraryId == info.libraryId else {
             throw CarryError("图库已断开或硬盘已更换。请重新连接并打开图库。")
         }
     }
@@ -226,10 +256,12 @@ public final class Catalog: @unchecked Sendable {
         else { throw CarryError("已有 .photocarry 目录无法识别。请选择正确的图库根目录。") }
         return info
     }
-    public static func verifyLocation(_ url: URL, id: UUID) throws {
+    public static func verifyLocation(_ url: URL, id: UUID, source: FolderSource = .portable) throws {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        guard (try? libraryInfo(at: url))?.libraryId == id
+        try Disk.directory(url.resolvingSymlinksInPath())
+        let indexRoot = try source.indexRoot(for: url.resolvingSymlinksInPath(), cacheDirectory: nil, create: false)
+        guard (try? libraryInfo(at: indexRoot))?.libraryId == id
         else { throw CarryError("找不到这份图库。请接入原硬盘，或从“打开图库”重新选择原目录。") }
     }
     public func checkPreviewSource(_ url: URL) throws {

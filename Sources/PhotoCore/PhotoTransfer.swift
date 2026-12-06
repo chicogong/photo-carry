@@ -52,6 +52,7 @@ extension Catalog {
         device: String, local: String, resource: String, filename: String, folder: String,
         writer: (URL) async throws -> Void
     ) async throws -> String {
+        guard !source.isCloud else { throw CarryError("请选择可写的本机或硬盘图库作为迁移目录。") }
         try requireWrite()
         let keys: [SQL] = [.text(device), .text(local), .text(resource)]
         let record = try db.run("SELECT path,hash FROM export_jobs WHERE device=? AND local=? AND resource=?", keys)
@@ -336,6 +337,7 @@ public enum PhotoTransfer {
         return true
     }
     private static func transferLock(_ cat: Catalog) throws -> Int32 {
+        guard !cat.source.isCloud else { throw CarryError("相册迁移需要本机或硬盘图库。") }
         try cat.requireWrite()
         let path = cat.management.appendingPathComponent("migration.lock")
         try Disk.regular(path, managed: true)

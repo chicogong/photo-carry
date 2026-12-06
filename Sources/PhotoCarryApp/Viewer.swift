@@ -16,6 +16,9 @@ struct Viewer: View {
     @ViewState private var renderedID: String?
     @ViewState private var problem: String?
     @ViewState private var quickLook: URL?
+    @ViewState private var attempt = 0
+    @ViewState private var openedSize: Int64?
+    @ViewState private var gestureItem: String?
     @ViewState private var zoom: CGFloat = 1
     @ViewState private var pinchStart: CGFloat = 1
     @ViewState private var pan = CGSize.zero
@@ -54,6 +57,7 @@ struct Viewer: View {
                     VStack(spacing: 10) {
                         Image(systemName: "exclamationmark.triangle").font(.title)
                         Text(problem).multilineTextAlignment(.center)
+                        if catalog.source.isCloud { Button("重新读取") { attempt += 1 }.buttonStyle(.bordered) }
                         if let source {
                             HStack {
                                 Button("系统快速查看") { quickLook = source }
@@ -78,7 +82,12 @@ struct Viewer: View {
                         }
                 } else if renderedID == item.id, let photo {
                     Image(decorative: photo, scale: 1).resizable().scaledToFit().scaleEffect(zoom).offset(pan)
-                } else { ProgressView().tint(.white) }
+                } else {
+                    VStack(spacing: 8) {
+                        ProgressView().tint(.white)
+                        if catalog.source.isCloud { Text("正在读取云端原件…").font(.caption).foregroundStyle(.white) }
+                    }
+                }
             }
             .clipped().contentShape(Rectangle())
             .gesture(drag, including: item.isVideo ? .subviews : .all)
@@ -156,11 +165,12 @@ struct Viewer: View {
             player = nil
             prefetch?.cancel()
         }
-        .task(id: item.id) {
+        .task(id: "\(item.id)-\(attempt)") {
             player?.pause()
             player?.replaceCurrentItem(with: nil)
             player = nil
             photo = Thumbnails.shared.cached(item, in: catalog)
+            openedSize = nil
             source = nil
             prefetch?.cancel()
             renderedID = item.id
@@ -173,13 +183,16 @@ struct Viewer: View {
             videoDetails = []
             let id = item.id
             do {
-                let (url, check) = try await offMain {
-                    let url = try catalog.sourceURL(item.relativePath)
-                    return (url, Result { try catalog.checkPreviewSource(url) })
-                }
+                let original = try await offMain { try catalog.sourceURL(item.relativePath) }
+                guard !Task.isCancelled, model.viewed?.id == id else { return }
+                if !catalog.source.isCloud { source = original }
+                let url = try await catalog.preparePreview(item.relativePath)
                 guard !Task.isCancelled, model.viewed?.id == id else { return }
                 source = url
-                try check.get()
+                if item.size < 0 {
+                    openedSize = try? await offMain { (try url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) }
+                    guard !Task.isCancelled, model.viewed?.id == id else { return }
+                }
                 if item.isVideo {
                     let movie = AVURLAsset(url: url)
                     async let playable = movie.load(.isPlayable)
@@ -193,22 +206,23 @@ struct Viewer: View {
                     guard !Task.isCancelled, model.viewed?.id == id else { return }
                     videoDetails = details
                 } else {
-                    let image = await Thumbnails.shared.image(item, in: catalog, pixels: 3200)
+                    let image = await Thumbnails.shared.image(item, in: catalog, pixels: previewPixels, openedByUser: true)
                     guard !Task.isCancelled, model.viewed?.id == id else { return }
                     guard let image else { throw CarryError("系统无法解码此图像。文件内容可能损坏，或编码不受支持。") }
                     photo = image
                 }
+                if catalog.source.isCloud { _ = await Thumbnails.shared.image(item, in: catalog, openedByUser: true) }
             } catch {
                 guard !Task.isCancelled, model.viewed?.id == id else { return }
                 problem = error.localizedDescription
             }
-            if !item.isVideo, let idx = model.media.firstIndex(where: { $0.id == id }), model.media.indices.contains(idx + 1) {
+            if !catalog.source.isCloud, !item.isVideo, let idx = model.media.firstIndex(where: { $0.id == id }), model.media.indices.contains(idx + 1) {
                 let next = model.media[idx + 1]
                 if !next.isVideo {
                     prefetch = Task {
                         try? await Task.sleep(nanoseconds: 250_000_000)
                         guard !Task.isCancelled else { return }
-                        _ = await Thumbnails.shared.image(next, in: catalog, pixels: 3200)
+                        _ = await Thumbnails.shared.image(next, in: catalog, pixels: previewPixels)
                     }
                 }
             }
@@ -245,7 +259,17 @@ struct Viewer: View {
             return .handled
         }
     }
-    private var fileSize: String { ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file) }
+    private var previewPixels: Int {
+        #if os(iOS)
+        return 2048
+        #else
+        return 3200
+        #endif
+    }
+    private var fileSize: String {
+        let bytes = item.size >= 0 ? item.size : (renderedID == item.id ? openedSize : nil)
+        return bytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "大小待下载"
+    }
 
     private static func summary(for movie: AVURLAsset, track: AVAssetTrack) async -> [String] {
         async let duration = try? movie.load(.duration)
@@ -277,11 +301,14 @@ struct Viewer: View {
 
     var drag: some Gesture {
         DragGesture(minimumDistance: 18).onChanged { v in
+            if gestureItem == nil { gestureItem = item.id }
             if zoom > 1 {
                 pan = CGSize(
                     width: startPan.width + v.translation.width, height: startPan.height + v.translation.height)
             }
         }.onEnded { v in
+            defer { gestureItem = nil }
+            guard gestureItem == item.id, model.viewed?.id == item.id else { return }
             if zoom > 1 {
                 startPan = pan
                 return

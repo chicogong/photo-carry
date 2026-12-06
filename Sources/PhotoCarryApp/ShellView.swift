@@ -37,19 +37,19 @@ struct ShellView: View {
                         NavigationStack { GalleryView(model: model) }.tag(0).tabItem {
                             Label("图库", systemImage: "photo.on.rectangle")
                         }
-                        NavigationStack { SidePanel(model: model) }.tag(1).tabItem {
+                        NavigationStack { if let cat = model.catalog { PhoneFolders(model: model, cat: cat, parent: "").id(cat.info.libraryId) } }.tag(1).tabItem {
                             Label("文件夹", systemImage: "folder")
                         }
                         NavigationStack { ReviewPanel(model: model) }.tag(2).tabItem {
                             Label("整理", systemImage: "checklist")
                         }
+                    }.fullScreenCover(isPresented: Binding(get: { model.viewed != nil }, set: { if !$0 { model.viewed = nil } })) {
+                        PhoneViewer(model: model)
                     }
                 #endif
             }
-            #if !os(macOS)
-                if let item = model.viewed, let cat = model.catalog { Viewer(model: model, item: item, catalog: cat) }
-            #endif
         }
+        #if os(macOS)
         .onDrop(of: [.fileURL], isTargeted: $dropTarget) { providers in
             guard providers.count == 1, let file = providers.first else { return false }
             file.loadObject(ofClass: NSURL.self) { object, _ in
@@ -63,7 +63,6 @@ struct ShellView: View {
                 RoundedRectangle(cornerRadius: 7).strokeBorder(.tint, lineWidth: 2).allowsHitTesting(false)
             }
         }
-        #if os(macOS)
             .frame(minWidth: 620, minHeight: 420).onReceive(
                 NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)
             ) { _ in model.checkConnection() }
@@ -81,7 +80,7 @@ struct ShellView: View {
                 isPresented: $model.openPicker, allowedContentTypes: [.folder]
             ) { result in
                 switch result {
-                case .success(let url): model.open(url)
+                case .success(let url): model.open(url, source: model.pickerSource)
                 case .failure(let error):
                     if (error as NSError).code != NSUserCancelledError { model.error = error.localizedDescription }
                 }
@@ -124,12 +123,23 @@ struct WelcomeView: View {
                         Text("随身硬盘相册").font(.headline).foregroundStyle(.secondary)
                     }
                 }
+                #if os(macOS)
                 Text("选择或拖入一个图库文件夹。").foregroundStyle(.secondary)
                 HStack(spacing: 12) {
                     Button { model.openPicker = true } label: { Label("打开图库", systemImage: "folder") }
                         .buttonStyle(.borderedProminent)
                     Button("浏览示例") { model.startDemo() }.buttonStyle(.bordered)
                 }.controlSize(.large)
+                #else
+                Text("在“文件”的“浏览”中选择硬盘或 iCloud 云盘里的图库文件夹。").foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 12) {
+                    Button { model.chooseFolder() } label: { Label("打开硬盘或本机文件夹", systemImage: "externaldrive").frame(maxWidth: .infinity) }
+                        .buttonStyle(.borderedProminent)
+                    Button { model.chooseFolder(.iCloudDrive) } label: { Label("打开 iCloud 云盘文件夹", systemImage: "icloud").frame(maxWidth: .infinity) }
+                        .buttonStyle(.bordered)
+                    Button("浏览示例") { model.startDemo() }.frame(maxWidth: .infinity)
+                }.controlSize(.large)
+                #endif
                 if !model.recents.isEmpty {
                     Divider()
                     Text("最近图库").font(.headline)
@@ -137,13 +147,17 @@ struct WelcomeView: View {
                         ForEach(model.recents) { recent in
                             Button { model.reopen(recent) } label: {
                                 HStack(spacing: 12) {
-                                    Image(systemName: "externaldrive").frame(width: 23)
+                                    Image(systemName: recent.source == .iCloudDrive ? "icloud" : "externaldrive").frame(width: 23)
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(recent.name).lineLimit(1)
+                                        #if os(macOS)
                                         if let path = recent.path {
                                             Text(path).font(.caption)
                                                 .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                                         }
+                                        #else
+                                        Text(recent.source == .iCloudDrive ? "iCloud 云盘" : "文件夹").font(.caption).foregroundStyle(.secondary)
+                                        #endif
                                     }
                                     Spacer(minLength: 8)
                                     Image(systemName: "chevron.forward").font(.caption).foregroundStyle(.secondary)
@@ -158,6 +172,7 @@ struct WelcomeView: View {
     }
 }
 
+#if os(macOS)
 struct SidePanel: View {
     @ObservedObject var model: LibraryModel
     var body: some View {
@@ -170,37 +185,12 @@ struct SidePanel: View {
                 }
             }.padding(.horizontal, 16).padding(.vertical, 14)
             Divider()
-            #if os(macOS)
                 if let cat = model.catalog {
                     FolderOutline(model: model, catalog: cat, revision: model.revision, selection: model.selection).id(
                         cat.info.libraryId
                     ).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-            #else
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 3) {
-                        ForEach(Shelf.allCases, id: \.self) { shelf in
-                            Button {
-                                model.change(shelf)
-                                model.mobileTab = 0
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: shelf.symbol).foregroundStyle(accent).frame(width: 20)
-                                    Text(shelf.title)
-                                    Spacer()
-                                }.padding(.vertical, 7).padding(.horizontal, 8).contentShape(Rectangle())
-                            }.buttonStyle(.plain).background(
-                                model.selection.shelf == shelf && model.selection.folder == nil
-                                    ? accent.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 7))
-                        }
-                        Divider().padding(.vertical, 10)
-                        Text("文件夹").font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.bottom, 4)
-                        if let cat = model.catalog {
-                            FolderList(model: model, cat: cat, parent: "", depth: 0).id(cat.info.libraryId)
-                        }
-                    }.padding(10)
-                }
-            #endif
+
             Divider()
 
             Menu {
@@ -216,60 +206,73 @@ struct SidePanel: View {
         }
     }
 }
-#if !os(macOS)
-    struct FolderList: View {
-        @ObservedObject var model: LibraryModel
-        let cat: Catalog
-        let parent: String
-        let depth: Int
-        @ViewState private var paths = [String]()
-        @ViewState private var expanded = Set<String>()
-        @ViewState private var cap = 60
-        var body: some View {
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(paths.prefix(cap), id: \.self) { path in
-                    HStack(spacing: 4) {
-                        Button {
-                            if expanded.contains(path) { expanded.remove(path) } else { expanded.insert(path) }
-                        } label: {
-                            Image(systemName: expanded.contains(path) ? "chevron.down" : "chevron.right").font(
-                                .caption2
-                            ).frame(width: 44, height: 44).contentShape(Rectangle())
-                        }.accessibilityLabel("展开或收起").buttonStyle(.plain)
-                        Button {
-                            expanded.insert(path)
-                            model.change(.all, folder: path)
-                            model.mobileTab = 0
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "folder").foregroundStyle(.secondary)
-                                Text((path as NSString).lastPathComponent).lineLimit(1)
-                                Spacer(minLength: 0)
-                            }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
-                        }.buttonStyle(.plain)
-                    }.background(
-                        model.selection.folder == path ? accent.opacity(0.13) : .clear,
-                        in: RoundedRectangle(cornerRadius: 4))
-                    if expanded.contains(path) {
-                        FolderList(model: model, cat: cat, parent: path, depth: depth + 1).padding(.leading, 9)
+#else
+private struct PhoneViewer: View {
+    @ObservedObject var model: LibraryModel
+    var body: some View {
+        if let item = model.viewed, let cat = model.catalog { Viewer(model: model, item: item, catalog: cat) }
+    }
+}
+
+private struct PhoneFolders: View {
+    @ObservedObject var model: LibraryModel
+    let cat: Catalog
+    let parent: String
+    @ViewState private var children = [(path: String, hasChildren: Bool)]()
+    @ViewState private var limit = 60
+
+    var body: some View {
+        List {
+            if parent.isEmpty {
+                Section {
+                    ForEach(Shelf.allCases, id: \.self) { shelf in
+                        Button { model.change(shelf); model.mobileTab = 0 } label: {
+                            Label(shelf.title, systemImage: shelf.symbol)
+                        }
+                    }
+                } header: { Text(cat.info.libraryName) }
+            } else {
+                Button { show(parent) } label: { Label("查看此文件夹的全部媒体", systemImage: "photo.on.rectangle") }
+            }
+            Section("文件夹") {
+                ForEach(children.prefix(limit), id: \.path) { child in
+                    let label = Label((child.path as NSString).lastPathComponent, systemImage: "folder")
+                    if child.hasChildren {
+                        NavigationLink { PhoneFolders(model: model, cat: cat, parent: child.path) } label: { label }
+                    } else {
+                        Button { show(child.path) } label: { label.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle()) }
                     }
                 }
-                if paths.count > cap { Button("更多文件夹") { cap += 60 }.buttonStyle(.borderless) }
-                if paths.isEmpty && depth > 0 { Text("无子目录").font(.caption).foregroundStyle(.tertiary) }
-            }.task(id: "\(model.revision)-\(cap)") {
-                let limit = cap + 1
-                if let list = try? await offMain({ try cat.childFolders(of: parent, limit: limit) }), !Task.isCancelled
-                {
-                    paths = list
-                }
+                if children.count > limit { Button("更多文件夹") { limit += 60 } }
             }
         }
+        .navigationTitle(parent.isEmpty ? "文件夹" : (parent as NSString).lastPathComponent)
+        .toolbar {
+            if parent.isEmpty {
+                Menu {
+                    Button("打开硬盘或本机文件夹") { model.chooseFolder() }
+                    Button("打开 iCloud 云盘文件夹") { model.chooseFolder(.iCloudDrive) }
+                    ForEach(model.recents.filter { $0.id != cat.info.libraryId }) { r in Button(r.name) { model.reopen(r) } }
+                    Button("关闭图库") { model.close() }
+                } label: { Label("切换图库", systemImage: "folder.badge.gearshape") }.disabled(model.migrating)
+            }
+        }
+        .task(id: "\(model.revision)-\(limit)") {
+            let size = limit + 1
+            do {
+                let list = try await offMain { try cat.folderChildren(of: parent, limit: size) }
+                if !Task.isCancelled { children = list }
+            } catch { if !Task.isCancelled { model.error = error.localizedDescription } }
+        }
     }
+    private func show(_ path: String) { model.change(.all, folder: path); model.mobileTab = 0 }
+}
 #endif
 struct ReviewPanel: View {
     @ObservedObject var model: LibraryModel
     var body: some View {
         List {
+            if model.catalog?.source.isCloud == true { Text("此 iCloud 云盘图库的整理记录保存在这台设备上。").font(.footnote).foregroundStyle(.secondary) }
             Button("从当前位置开始整理") {
                 model.mobileTab = 0
                 model.reviewMode = true

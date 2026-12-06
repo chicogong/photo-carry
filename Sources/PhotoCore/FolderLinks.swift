@@ -56,7 +56,7 @@ extension Catalog {
 
     /// Only the selected subtree is inspected. Each completed directory is cached by its modification time.
     @discardableResult public func prepareFolderLinks(_ folder: String, changed: () -> Void = {}) throws -> Bool {
-        guard !folder.isEmpty else { return false }
+        guard !source.isCloud, !folder.isEmpty else { return false }
         var modified = false
         let range: [SQL] = [.text(folder + "/"), .text(folder + "0")]
         let dirs =

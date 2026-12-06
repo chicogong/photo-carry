@@ -123,7 +123,7 @@ private struct DirectoryInventory {
     let stamp: Double
     let children: [String]
     let files: [FileStamp]
-    init(root: URL, path: String, libraryID: UUID) throws {
+    init(root: URL, path: String, libraryID: UUID, source: FolderSource) throws {
         self.path = path
         let dir = try Disk.child(root, path)
         let keys: Set<URLResourceKey> = [
@@ -134,12 +134,24 @@ private struct DirectoryInventory {
             try dir.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?
             .timeIntervalSince1970 ?? 0
         let entries = try Disk.fm.contentsOfDirectory(
-            at: dir, includingPropertiesForKeys: Array(keys), options: .skipsHiddenFiles)
+            at: dir, includingPropertiesForKeys: Array(keys), options: source.isCloud ? [] : .skipsHiddenFiles)
         var children = [String]()
         var files = [FileStamp]()
+        // Older iCloud providers expose a hidden .filename.ext.icloud placeholder until the first download.
+        let visibleNames = source.isCloud ? Set(entries.lazy.map(\.lastPathComponent).filter { !$0.hasPrefix(".") }) : []
         for url in entries {
             let name = url.lastPathComponent
-            if name.hasPrefix(".") || Disk.isPackage(name) || (path.isEmpty && Catalog.isReviewDirectory(url, libraryID: libraryID)) { continue }
+            if source.isCloud, name.hasPrefix("."), name.hasSuffix(".icloud"), name.count > 8 {
+                let originalName = String(name.dropFirst().dropLast(7))
+                if !originalName.hasPrefix("."), !visibleNames.contains(originalName),
+                    let values = try? url.resourceValues(forKeys: keys), values.isRegularFile == true, values.isSymbolicLink != true,
+                    let file = FileStamp(url: dir.appendingPathComponent(originalName), folder: path, size: -1,
+                        mtime: values.contentModificationDate?.timeIntervalSince1970 ?? 0, inode: 0) {
+                    files.append(file)
+                }
+                continue
+            }
+            if name.hasPrefix(".") || Disk.isPackage(name) || (path.isEmpty && !source.isCloud && Catalog.isReviewDirectory(url, libraryID: libraryID)) { continue }
             let v = try url.resourceValues(forKeys: keys)
             guard v.isSymbolicLink != true else { continue }
             if v.isDirectory == true {
@@ -216,6 +228,7 @@ extension Catalog {
         try checkConnection()
         let fd = try scanLock()
         defer { if fd >= 0 { Darwin.close(fd) } }
+        let readMetadata = includeMetadata && !source.isCloud
         let input = Set(requested)
         for path in input { _ = try Disk.components(path) }
         let scope =
@@ -306,7 +319,7 @@ extension Catalog {
                     continue
                 }
                 try upsert(f, metadata: Metadata(date: f.mtime), run: run)
-                if f.kind != .sidecar { try db.run("INSERT OR IGNORE INTO file_probe VALUES(?)", [.text(f.path)]) }
+                if !source.isCloud, f.kind != .sidecar { try db.run("INSERT OR IGNORE INTO file_probe VALUES(?)", [.text(f.path)]) }
             }
             scanned += files.count
         }
@@ -344,7 +357,7 @@ extension Catalog {
                 let path = row[0].string
                 let priority = row[1].integer
                 let inv: DirectoryInventory
-                do { inv = try DirectoryInventory(root: root, path: path, libraryID: info.libraryId) } catch {
+                do { inv = try DirectoryInventory(root: root, path: path, libraryID: info.libraryId, source: source) } catch {
                     try checkConnection()
                     warnings += 1
                     try db.transaction {
@@ -426,8 +439,8 @@ extension Catalog {
         }
         progress(
             ScanProgress(
-                scanned: scanned, folder: "", finished: !includeMetadata, warnings: warnings, directoriesChanged: true))
-        if includeMetadata {
+                scanned: scanned, folder: "", finished: !readMetadata, warnings: warnings, directoriesChanged: true))
+        if readMetadata {
             try probeFiles(in: nil, cancelled: cancelled) { folder in
                 progress(
                     ScanProgress(
@@ -451,7 +464,7 @@ extension Catalog {
     public func finishMetadata(
         in folder: String? = nil, cancelled: () -> Bool = { false }, progress: (String) -> Void = { _ in }
     ) throws {
-        guard try !reader.run("SELECT 1 FROM sqlite_master WHERE name='file_probe'").isEmpty,
+        guard !source.isCloud, try !reader.run("SELECT 1 FROM sqlite_master WHERE name='file_probe'").isEmpty,
             try !reader.run("SELECT 1 FROM file_probe LIMIT 1").isEmpty
         else { return }
         guard !readOnly || transient else { throw CarryError("请在可写图库中完成拍摄信息读取。") }
@@ -537,7 +550,7 @@ extension Catalog {
                 if !Disk.fm.fileExists(atPath: old.path) { id = candidates[0][0].string }
             }
         }
-        if id == nil {
+        if id == nil, !source.isCloud {
             let candidates = try db.run(
                 """
                 SELECT a.id,a.path,h.sample FROM identity_hints h JOIN assets a ON a.id=h.id

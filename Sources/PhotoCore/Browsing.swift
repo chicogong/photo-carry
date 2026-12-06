@@ -284,7 +284,7 @@ extension Catalog {
     public func pendingTotals() throws -> (count: Int, bytes: Int64) {
         let r = try statistics.run(
             """
-            SELECT count(DISTINCT f.id),coalesce(sum(a.size),0) FROM flags f JOIN assets a ON (a.id=f.id OR a.owner=f.id)
+            SELECT count(DISTINCT f.id),coalesce(sum(max(0,a.size)),0) FROM flags f JOIN assets a ON (a.id=f.id OR a.owner=f.id)
             WHERE f.review='pending' AND a.missing=0
             """
         ).first
@@ -294,7 +294,7 @@ extension Catalog {
         try requireWrite()
         try db.transaction {
             guard let item = try asset(id: id), !item.missing else { throw CarryError("原件索引已发生变化，请刷新。") }
-            if try db.run("SELECT 1 FROM identity_hints WHERE id=?", [.text(id)]).isEmpty,
+            if !source.isCloud, try db.run("SELECT 1 FROM identity_hints WHERE id=?", [.text(id)]).isEmpty,
                 let url = try? sourceURL(item.relativePath), let hint = try? Self.sample(url)
             {
                 try db.run(

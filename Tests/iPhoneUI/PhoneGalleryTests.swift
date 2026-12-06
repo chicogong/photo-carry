@@ -1,0 +1,47 @@
+import XCTest
+
+final class PhoneGalleryTests: XCTestCase {
+    func testBrowseReviewAndReopen() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        defer { attach(app, "结束画面") }
+        XCTAssertTrue(app.buttons["打开 iCloud 云盘文件夹"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["打开硬盘或本机文件夹"].exists)
+        attach(app, "打开图库")
+        app.buttons["浏览示例"].tap()
+
+        let movie = app.buttons["海岸短片.mov"]
+        XCTAssertTrue(movie.waitForExistence(timeout: 30))
+        attach(app, "示例网格")
+        movie.tap()
+        let summary = app.staticTexts["video-summary"]
+        XCTAssertTrue(summary.waitForExistence(timeout: 10))
+        let resolution = NSPredicate(format: "label CONTAINS %@", "×")
+        let ready = XCTNSPredicateExpectation(predicate: resolution, object: summary)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 20), .completed)
+        attach(app, "视频预览")
+        app.buttons["收藏"].tap()
+        app.buttons["返回图库"].tap()
+        app.tabBars.buttons["整理"].tap()
+        app.buttons["收藏"].tap()
+        XCTAssertTrue(movie.waitForExistence(timeout: 8))
+        app.tabBars.buttons["文件夹"].tap()
+        app.buttons["海岸"].tap()
+        XCTAssertTrue(app.buttons["暮色灯塔.jpg"].waitForExistence(timeout: 8))
+        app.tabBars.buttons["文件夹"].tap()
+        app.buttons["切换图库"].tap()
+        app.buttons["关闭图库"].tap()
+        let recent = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "recent-")).first
+        XCTAssertTrue(recent.waitForExistence(timeout: 8))
+        recent.tap()
+        XCTAssertTrue(app.buttons["暮色灯塔.jpg"].waitForExistence(timeout: 12))
+    }
+
+    private func attach(_ app: XCUIApplication, _ name: String) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+}

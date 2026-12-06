@@ -28,7 +28,7 @@ public final class Thumbnails: @unchecked Sendable {
     public func cached(_ asset: Asset, in catalog: Catalog, pixels: Int = 384) -> CGImage? {
         memory.object(forKey: key(asset, catalog, pixels) as NSString)
     }
-    public func image(_ asset: Asset, in catalog: Catalog, pixels: Int = 384) async -> CGImage? {
+    public func image(_ asset: Asset, in catalog: Catalog, pixels: Int = 384, openedByUser: Bool = false) async -> CGImage? {
         guard !Task.isCancelled else { return nil }
         let key = key(asset, catalog, pixels)
         if let hit = memory.object(forKey: key as NSString) { return hit }
@@ -52,7 +52,7 @@ public final class Thumbnails: @unchecked Sendable {
                                 return image
                             }
                             guard let original = try? catalog.sourceURL(asset.relativePath), !asset.missing,
-                                operation?.isCancelled == false
+                                operation?.isCancelled == false, !catalog.source.isCloud || openedByUser || catalog.isDownloaded(original)
                             else { return nil }
                             let decoded: CGImage? = try? coordinatedRead(original) { url in
                                 if asset.isVideo {
@@ -166,6 +166,53 @@ private final class DecodeGate: @unchecked Sendable {
         lock.unlock()
         op?.cancel()
         w?.resume(returning: nil)
+    }
+}
+
+extension Catalog {
+    // A status lookup never opens a file. Unknown provider status is treated as online-only in the grid.
+    func isDownloaded(_ url: URL) -> Bool {
+        guard let node = try? Disk.node(url), node.st_mode & S_IFMT == S_IFREG, node.st_flags & UInt32(SF_DATALESS) == 0,
+            let status = try? url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]).ubiquitousItemDownloadingStatus
+        else { return false }
+        return status == .current || status == .downloaded
+    }
+
+    /// Only the current viewer calls this. Cancellation releases a coordinated read waiting on the provider.
+    public func preparePreview(_ path: String) async throws -> URL {
+        let coordinator = NSFileCoordinator()
+        return try await withTaskCancellationHandler {
+            try await Task.detached(priority: .userInitiated) {
+                try Task.checkCancellation()
+                let url = try self.sourceURL(path)
+                if self.source.isCloud {
+                    let values = try? url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey])
+                    let placeholder = url.deletingLastPathComponent().appendingPathComponent("." + url.lastPathComponent + ".icloud")
+                    if values?.ubiquitousItemDownloadingStatus == .notDownloaded {
+                        try Disk.fm.startDownloadingUbiquitousItem(at: url)
+                    } else if try Disk.node(url) == nil, try Disk.node(placeholder) != nil {
+                        do { try Disk.fm.startDownloadingUbiquitousItem(at: url) }
+                        catch { try Disk.fm.startDownloadingUbiquitousItem(at: placeholder) }
+                    }
+                    var outcome: Result<URL, Error>?
+                    var error: NSError?
+                    coordinator.coordinate(readingItemAt: url, options: .withoutChanges, error: &error) { available in
+                        outcome = Result {
+                            try self.checkPreviewSource(available)
+                            let file = try FileHandle(forReadingFrom: available)
+                            defer { try? file.close() }
+                            guard try file.read(upToCount: 1)?.isEmpty == false else { throw CarryError("原件尚未下载完成。") }
+                            return available
+                        }
+                    }
+                    if let error { throw error }
+                    guard let outcome else { throw CarryError("文件提供方暂时无法读取原件，请检查网络后重试。") }
+                    return try outcome.get()
+                }
+                try self.checkPreviewSource(url)
+                return url
+            }.value
+        } onCancel: { coordinator.cancel() }
     }
 }
 

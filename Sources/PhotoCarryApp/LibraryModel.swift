@@ -20,6 +20,7 @@ struct RecentLibrary: Codable, Identifiable {
     let name: String
     var bookmark: Data
     var path: String? = nil
+    var source: FolderSource? = nil
 }
 
 @MainActor final class LibraryModel: ObservableObject {
@@ -36,6 +37,11 @@ struct RecentLibrary: Codable, Identifiable {
     @Published var viewed: Asset?
     @Published var selectedID: String?
     @Published var openPicker = false
+    private(set) var pickerSource: FolderSource?
+    func chooseFolder(_ source: FolderSource? = nil) {
+        pickerSource = source
+        openPicker = true
+    }
     @Published var transferSheet = false
     @Published var migrating = false
     @Published var migrationText = ""
@@ -104,7 +110,7 @@ struct RecentLibrary: Codable, Identifiable {
     private let readOnlySession: Bool
     init(readOnly: Bool = false) { readOnlySession = readOnly }
 
-    func open(_ url: URL, access requested: Catalog.Access = .openOrCreate, expectedID: UUID? = nil) {
+    func open(_ url: URL, access requested: Catalog.Access = .openOrCreate, expectedID: UUID? = nil, source: FolderSource? = nil) {
         guard !migrating else { return }
         let access: Catalog.Access = readOnlySession ? .existingReadOnly
             : (expectedID != nil && requested == .openOrCreate ? .existing : requested)
@@ -115,8 +121,8 @@ struct RecentLibrary: Codable, Identifiable {
         Task {
             do {
                 let (cat, work) = try await offMain {
-                    if let expectedID { try Catalog.verifyLocation(url, id: expectedID) }
-                    let cat = try Catalog.openSelected(url, access: access)
+                    if let expectedID { try Catalog.verifyLocation(url, id: expectedID, source: source ?? .portable) }
+                    let cat = try Catalog.openSelected(url, access: access, source: source)
                     if let expectedID, cat.info.libraryId != expectedID { throw CarryError("硬盘已更换，请重新选择图库。") }
                     return (cat, try cat.startupWork())
                 }
@@ -166,7 +172,7 @@ struct RecentLibrary: Codable, Identifiable {
         let old = recents.first { $0.id == cat.info.libraryId }
         recents.removeAll { $0.id == cat.info.libraryId }
         recents.insert(RecentLibrary(id: cat.info.libraryId, name: cat.info.libraryName, bookmark: old?.bookmark ?? Data(),
-            path: url.path), at: 0)
+            path: url.path, source: cat.source), at: 0)
         recents = Array(recents.prefix(12))
         saveRecents()
         let data = try? await offMain(priority: .utility) {
@@ -197,17 +203,17 @@ struct RecentLibrary: Codable, Identifiable {
                     var stale = false
                     for option in options where !recent.bookmark.isEmpty {
                         if let url = try? URL(resolvingBookmarkData: recent.bookmark, options: option, relativeTo: nil,
-                            bookmarkDataIsStale: &stale), (try? Catalog.verifyLocation(url, id: recent.id)) != nil { return url }
+                            bookmarkDataIsStale: &stale), (try? Catalog.verifyLocation(url, id: recent.id, source: recent.source ?? .portable)) != nil { return url }
                     }
                     if let path = recent.path {
                         let url = URL(fileURLWithPath: path, isDirectory: true)
-                        try Catalog.verifyLocation(url, id: recent.id)
+                        try Catalog.verifyLocation(url, id: recent.id, source: recent.source ?? .portable)
                         return url
                     }
                     throw CarryError("请接入「\(recent.name)」所在的硬盘，或从“打开图库”重新选择原目录。")
                 }
                 guard openingToken == token else { return }
-                open(url, expectedID: recent.id)
+                open(url, expectedID: recent.id, source: recent.source)
             } catch {
                 if openingToken == token { opening = false; self.error = error.localizedDescription }
             }
@@ -316,7 +322,7 @@ struct RecentLibrary: Codable, Identifiable {
             } catch {
                 guard catalog === cat else { return }
                 close()
-                self.error = "图库连接已中断。重新接入硬盘后，可以从最近图库继续。"
+                self.error = cat.source.isCloud ? "暂时无法访问 iCloud 云盘。请在“文件”中检查连接，然后重新打开图库。" : "图库连接已中断。重新接入硬盘后，可以从最近图库继续。"
             }
         }
     }

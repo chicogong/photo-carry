@@ -3,14 +3,6 @@ import SwiftUI
 #if canImport(PhotoCore)
     import PhotoCore
 #endif
-#if !os(macOS)
-    private struct GridPositions: PreferenceKey {
-        static let defaultValue = [String: CGFloat]()
-        static func reduce(value: inout [String: CGFloat], nextValue: () -> [String: CGFloat]) {
-            value.merge(nextValue(), uniquingKeysWith: { _, new in new })
-        }
-    }
-#endif
 struct GalleryView: View {
     @ObservedObject var model: LibraryModel
     @ViewState private var showTimeline = false
@@ -18,13 +10,11 @@ struct GalleryView: View {
     @ViewState private var restorePrompt = false
     #if !os(macOS)
         @ViewState private var baseDensity: Double?
+        @ViewState private var firstVisibleID: String?
     #endif
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                #if !os(macOS)
-                    Text(model.title).font(.headline).lineLimit(1)
-                #endif
                 Text(!model.countReady || (model.checkingLinks && model.total == 0) ? "正在读取…"
                     : model.checkingLinks ? "已读取 \(model.total.formatted()) 项…" : "\(model.total.formatted()) 个项目").foregroundStyle(.secondary).monospacedDigit()
                 if model.selection.shelf == .pending, model.countReady {
@@ -38,9 +28,6 @@ struct GalleryView: View {
                     } label: {
                         Label("在 Finder 中打开", systemImage: "folder")
                     }.help(reviewShelf ? "查看硬盘上的「" + model.selection.shelf.title + "」快捷方式" : "在 Finder 中打开当前位置")
-                #else
-                    timeline
-                    options
                 #endif
             }.font(.subheadline).padding(.horizontal, 12).padding(.vertical, 8)
             if reviewShelf {
@@ -77,10 +64,9 @@ struct GalleryView: View {
                     emptyState
                 } else {
                     GeometryReader { geometry in
-                        ScrollViewReader { reader in
                             ScrollView {
                                 LazyVGrid(
-                                    columns: [GridItem(.adaptive(minimum: CGFloat(model.density)), spacing: 5)],
+                                    columns: [GridItem(.adaptive(minimum: min(CGFloat(model.density), max(76, (geometry.size.width - 29) / 2))), spacing: 5)],
                                     spacing: 5
                                 ) {
                                     ForEach(model.media) { item in
@@ -90,31 +76,17 @@ struct GalleryView: View {
                                             } label: {
                                                 ThumbnailCell(
                                                     item: item, cat: cat, selected: item.id == model.selectedID)
-                                            }.buttonStyle(.plain).id(item.id).accessibilityLabel(item.name).background {
-                                                GeometryReader { cell in
-                                                    Color.clear.preference(
-                                                        key: GridPositions.self,
-                                                        value: [item.id: cell.frame(in: .named("galleryViewport")).maxY]
-                                                    )
-                                                }
-                                            }
+                                            }.buttonStyle(.plain).id(item.id).accessibilityLabel(item.name)
                                         }
                                     }
-                                }.padding(.horizontal, 12)
-                            }.coordinateSpace(name: "galleryViewport").onPreferenceChange(GridPositions.self) {
-                                positions in
-                                guard model.viewed == nil,
-                                    let first = model.media.first(where: { (positions[$0.id] ?? -1) > 1 }),
-                                    model.topVisibleID != first.id
-                                else { return }
-                                model.topVisibleID = first.id
+                                }.scrollTargetLayout().padding(.horizontal, 12)
+                            }.scrollPosition(id: $firstVisibleID, anchor: .top)
+                            .onChange(of: firstVisibleID) { _, id in
+                                guard model.viewed == nil, let id, model.topVisibleID != id else { return }
+                                model.topVisibleID = id
                                 model.persist()
-                            }.task(id: model.scrollRequest) {
-                                guard let id = model.scrollRequest?.id else { return }
-                                await Task.yield()
-                                if !Task.isCancelled { reader.scrollTo(id, anchor: .top) }
-                            }.onChange(of: model.selectedID) { _, id in
-                                if model.viewed == nil, let id { reader.scrollTo(id, anchor: .center) }
+                            }.onChange(of: model.scrollRequest, initial: true) { _, request in
+                                if let request { firstVisibleID = request.id }
                             }.simultaneousGesture(
                                 MagnificationGesture().onChanged { v in
                                     if baseDensity == nil { baseDensity = model.density }
@@ -123,7 +95,6 @@ struct GalleryView: View {
                                     baseDensity = nil
                                     model.persist()
                                 })
-                        }
                     }
                 }
             #endif
@@ -158,14 +129,15 @@ struct GalleryView: View {
         }.background(.background)
         .searchable(text: $model.findText, prompt: "搜索文件名或路径")
         .onChange(of: model.findText) { _, text in model.search(text) }
-        #if os(macOS)
+        #if os(iOS)
+        .navigationTitle(model.title).navigationBarTitleDisplayMode(.inline)
+        #endif
         .toolbar {
             if model.viewed == nil {
                 ToolbarItem { timeline }
                 ToolbarItem { options }
             }
         }
-        #endif
         .confirmationDialog("恢复所有待删除标记？", isPresented: $restorePrompt) {
             Button("恢复全部") {
                 model.writeAction { cat in
@@ -185,7 +157,7 @@ struct GalleryView: View {
                 model.findText.isEmpty
                     ? (model.scanning && !model.readingMetadata && model.selection.shelf == .all
                         ? "此处暂未收录媒体" : "这里还没有媒体") : "未找到匹配的媒体", systemImage: model.selection.shelf.symbol,
-                description: Text(model.selection.shelf == .pending ? "整理时按 D 或上滑可标记项目。" : model.selection.shelf == .favorites ? "在预览中点爱心或按 F 加入收藏。" : "可以在 Finder 中查看原目录，或清除搜索和月份筛选。"))
+                description: Text(model.selection.shelf == .pending ? "整理时按 D 或上滑可标记项目。" : model.selection.shelf == .favorites ? "在预览中点爱心或按 F 加入收藏。" : "请检查所选文件夹、搜索词和月份筛选。"))
         }
     }
     private var timeline: some View {
@@ -244,11 +216,13 @@ struct GalleryView: View {
             Button("刷新索引") { model.startScan() }.disabled(
                 model.scanning || model.migrating || model.catalog?.readOnly == true && model.catalog?.transient != true
             )
-            Button("重新读取全部媒体元数据") { model.startScan(rebuild: true) }.disabled(model.scanning || !model.canEdit)
+            Button(model.catalog?.source.isCloud == true ? "重建云端文件目录" : "重新读取全部媒体元数据") { model.startScan(rebuild: true) }.disabled(model.scanning || !model.canEdit)
+            if model.catalog?.source.isCloud != true {
             Button("Apple 相册迁移…") {
                 model.report = nil
                 model.transferSheet = true
             }.disabled(!model.canEdit)
+            }
             Button("导出关系清单") {
                 model.writeAction(afterScan: true) { cat in "已保存 " + (try cat.exportManifest()).lastPathComponent }
             }.disabled(!model.canEdit)
@@ -282,10 +256,11 @@ struct GalleryView: View {
                                 width: geo.size.width, height: geo.size.height
                             ).clipped()
                         } else {
-                            Image(
-                                systemName: item.missing
-                                    ? "externaldrive.badge.exclamationmark" : (item.isVideo ? "film" : "photo")
-                            ).foregroundStyle(.tertiary)
+                            VStack(spacing: 5) {
+                                Image(systemName: item.missing ? "externaldrive.badge.exclamationmark"
+                                    : cat.source.isCloud ? "icloud" : (item.isVideo ? "film" : "photo"))
+                                if cat.source.isCloud { Text(item.name).font(.caption2).lineLimit(2).multilineTextAlignment(.center) }
+                            }.padding(5).foregroundStyle(.secondary)
                         }
                     }.frame(width: geo.size.width, height: geo.size.height)
                 }
