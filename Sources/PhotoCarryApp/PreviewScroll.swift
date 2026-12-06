@@ -45,10 +45,8 @@ struct PreviewScroll: NSViewRepresentable {
             detach()
             guard window != nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-                MainActor.assumeIsolated {
-                    guard let self else { return event }
-                    return self.handle(event)
-                }
+                let consumed = MainActor.assumeIsolated { self?.consume(event) == true }
+                return consumed ? nil : event
             }
         }
         func detach() {
@@ -56,18 +54,18 @@ struct PreviewScroll: NSViewRepresentable {
             monitor = nil
             swipe.cancel()
         }
-        private func handle(_ event: NSEvent) -> NSEvent? {
+        func consume(_ event: NSEvent) -> Bool {
             guard let input, input.enabled, let window, window.isKeyWindow, window.attachedSheet == nil,
                 event.window === window, event.hasPreciseScrollingDeltas, event.momentumPhase.isEmpty,
-                !event.phase.isEmpty else { swipe.cancel(); return event }
+                !event.phase.isEmpty else { swipe.cancel(); return false }
             let point = convert(event.locationInWindow, from: nil)
             guard bounds.contains(point), !input.video || point.y > bounds.minY + 60,
-                !event.phase.contains(.cancelled) else { swipe.cancel(); return event }
+                !event.phase.contains(.cancelled) else { swipe.cancel(); return false }
             if event.phase.contains(.began) { swipe.begin(input.id) }
             let sign = event.isDirectionInvertedFromDevice ? 1.0 : -1.0
             if let action = swipe.move(event.scrollingDeltaX * sign, event.scrollingDeltaY * sign,
                 ended: event.phase.contains(.ended), id: input.id) { input.perform(action) }
-            return nil
+            return true
         }
     }
 }

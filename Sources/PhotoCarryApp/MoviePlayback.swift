@@ -15,6 +15,8 @@ enum ViewerDefaults {
     private var observer: Any?
     private var positionKey: String?
     private var prepared = false
+    private var visible = false
+    private var shouldAutoplay = false
 
     func open(_ movie: AVAsset, item: Asset, library: UUID, autoplay: Bool, remember: Bool) async {
         close()
@@ -22,6 +24,7 @@ enum ViewerDefaults {
         let key = "movie.\(library.uuidString).\(item.id).\(item.size).\(item.modified)"
         player = current
         positionKey = remember ? key : nil
+        shouldAutoplay = autoplay
         let position = remember ? UserDefaults.standard.double(forKey: key) : 0
         if position >= 1 {
             await current.seek(to: CMTime(seconds: position, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
@@ -34,7 +37,25 @@ enum ViewerDefaults {
                 MainActor.assumeIsolated { if let self, self.player === current { self.save() } }
             }
         }
-        if autoplay { current.play() }
+        startIfReady(current)
+    }
+
+    func displayed(_ current: AVPlayer) {
+        guard player === current else { return }
+        visible = true
+        startIfReady(current)
+    }
+
+    func startIfReady(_ current: AVPlayer) {
+        guard player === current, prepared, visible, shouldAutoplay, current.currentItem?.status == .readyToPlay else { return }
+        shouldAutoplay = false
+        current.play()
+    }
+
+    func suspend() {
+        shouldAutoplay = false
+        player?.pause()
+        save()
     }
 
     func save() {
@@ -59,5 +80,7 @@ enum ViewerDefaults {
         self.player = nil
         positionKey = nil
         prepared = false
+        visible = false
+        shouldAutoplay = false
     }
 }

@@ -494,7 +494,7 @@ struct RecentLibrary: Codable, Identifiable {
         }
         scanTask?.cancel()
     }
-    func change(_ shelf: Shelf, folder: String? = nil) {
+    func change(_ shelf: Shelf, folder: String? = nil, reveal id: String? = nil) {
         if !media.isEmpty { persist(now: true) }
         linkTask?.cancel()
         checkingLinks = false
@@ -538,7 +538,7 @@ struct RecentLibrary: Codable, Identifiable {
             topVisibleID = pendingAnchor
             selection.order = prefs.order
             density = prefs.density
-            reload()
+            if let id { openPosition(prefs.offset, id: id, scope: selection, cat: cat) } else { reload() }
             if let folder {
                 loadFolderLinks(folder, in: cat)
                 if scanning {
@@ -729,7 +729,7 @@ struct RecentLibrary: Codable, Identifiable {
         loadingPage = false
         let scope = selection
         let rank = offset + i
-        let hasFollowing = rank + 1 < total
+        let hasFollowing = rank + 1 < total || (!countReady && media.count == pageSize)
         let next = media.indices.contains(i + 1) ? media[i + 1] : nil
         let leaves =
             (selection.shelf == .pending && item.review != "pending")
@@ -769,9 +769,9 @@ struct RecentLibrary: Codable, Identifiable {
                 }
                 return
             }
-            guard catalog === cat, selection == scope else { return }
+            guard catalog === cat, selection == scope, pendingEdits == 1 else { return }
             if crossPage && viewed == nil { openPosition(leaves ? rank : rank + 1, scope: scope, cat: cat) }
-            else if viewed == nil || leaves { reload() }
+            else if viewed == nil || leaves || !countReady { reload() }
         }
     }
     func restorePending() {
@@ -807,11 +807,9 @@ struct RecentLibrary: Codable, Identifiable {
                 let position = try await offMain { try cat.position(id: a.id, in: scope, nearPageAt: hint, pageSize: limit) }
                 guard catalog === cat, selection == scope else { return }
                 if let position {
-                    openPosition(position, scope: scope, cat: cat)
+                    openPosition(position, id: a.id, scope: scope, cat: cat)
                 } else {
-                    // Keep the user's folder and filters when the restored item leaves this collection.
-                    viewed = nil
-                    reload()
+                    change(a.missing ? .missing : .all, reveal: a.id)
                 }
                 notice = "已撤销整理"
             } catch { if catalog === cat { self.error = error.localizedDescription } }

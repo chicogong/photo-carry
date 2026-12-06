@@ -26,6 +26,7 @@ struct Viewer: View {
     @AppStorage(ViewerDefaults.clickToMark) private var clickToMark = false
     @Environment(\.scenePhase) private var scenePhase
     @ViewState private var readyID: String?
+    @ViewState private var playStatus = AVPlayer.TimeControlStatus.paused
     @ViewState private var videoDetails = [String]()
     @ViewState private var source: URL?
     @ViewState private var renderedID: String?
@@ -60,7 +61,10 @@ struct Viewer: View {
                     }.padding(16).foregroundStyle(.white).environment(\.colorScheme, .dark)
                 } else if renderedID == item.id, let player = playback.player, let active = player.currentItem, item.isVideo {
                     VideoPlayer(player: player).id(item.id)
+                        .onAppear { playback.displayed(player) }
+                        .onReceive(player.publisher(for: \.timeControlStatus).removeDuplicates()) { playStatus = $0 }
                         .onReceive(active.publisher(for: \.status)) { status in
+                            if status == .readyToPlay { playback.startIfReady(player) }
                             if status == .failed, model.viewed?.id == item.id {
                                 problem = "视频解码失败。" + (active.error?.localizedDescription ?? "可用其他播放器打开原件。")
                                 player.pause()
@@ -137,6 +141,7 @@ struct Viewer: View {
             if item.isVideo {
                 Text(([fileSize] + (renderedID == item.id ? videoDetails : [])).joined(separator: " · "))
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
+                    .accessibilityValue(playStatus == .playing ? "正在播放" : playStatus == .paused ? "已暂停" : "正在缓冲")
                     .accessibilityIdentifier("video-summary").padding(.top, 6)
             }
             ViewThatFits(in: .horizontal) {
@@ -183,6 +188,7 @@ struct Viewer: View {
         .focusable().focused($focused)
         #if os(macOS)
             .focusEffectDisabled()
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in playback.save() }
         #endif
         .onAppear { focused = true }
         .onDisappear {
@@ -203,6 +209,7 @@ struct Viewer: View {
             pinchStart = 1
             pan = .zero
             startPan = .zero
+            playStatus = .paused
             videoDetails = []
             let id = item.id
             do {
@@ -256,7 +263,7 @@ struct Viewer: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background { playback.player?.pause(); playback.save() }
+            if phase == .background { playback.suspend() }
         }
         .task(id: model.showInfo ? item.id : nil) {
             companions = []

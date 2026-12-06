@@ -150,7 +150,7 @@ private final class TestScrollEvent: NSEvent {
             event.step = phase
             event.inverted = inverted
             event.dy = CGFloat(inverted ? dy : -dy)
-            NSApp.sendEvent(event)
+            guard anchor.consume(event) else { throw CarryError("Preview rejected trackpad event (key window: \(window.isKeyWindow))") }
         }
     }
 
@@ -188,7 +188,13 @@ private final class TestScrollEvent: NSEvent {
             }
             press(" ", code: 49, window: window)
         }
-        try await wait("video autoplay clock advanced") { active.currentTime().seconds > 0.12 && active.rate > 0 }
+        do {
+            try await wait("video autoplay clock advanced") { active.currentTime().seconds > 0.12 && active.rate > 0 }
+        } catch {
+            print("PLAYER_STATE", active.rate, active.currentTime().seconds, active.timeControlStatus.rawValue,
+                active.reasonForWaitingToPlay?.rawValue ?? "", active.currentItem?.duration.seconds ?? -1)
+            throw error
+        }
         press(" ", code: 49, window: window)
         try await wait("video paused") { active.timeControlStatus == .paused }
         if screenshots != nil {
@@ -211,6 +217,53 @@ private final class TestScrollEvent: NSEvent {
         try await wait("video closed and released") { model.viewed == nil && active.currentItem == nil }
         print("VIDEO_PLAY_PAUSE_RETURN PASS"); fflush(stdout)
     }
+    @MainActor static func captureReview(_ cat: Catalog, in directory: URL) async throws {
+        let host = NSHostingView(rootView: PendingReview(catalog: cat).environment(\.locale, Locale(identifier: "zh-Hans")))
+        let panel = NSPanel(contentRect: NSRect(x: -1600, y: 100, width: 620, height: 425),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        let previous = NSApp.keyWindow
+        panel.contentView = host
+        panel.orderFront(nil)
+        defer { panel.orderOut(nil); previous?.makeKeyAndOrderFront(nil) }
+        try await Task.sleep(for: .milliseconds(350))
+        try capture(host, directory.appendingPathComponent("pending-originals.png"))
+    }
+
+    @MainActor static func pageBoundary(_ sample: URL, beside root: URL) async throws {
+        let folder = root.deletingLastPathComponent().appendingPathComponent("分页测试")
+        let cat = try await offMain {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            for i in 0..<123 {
+                try FileManager.default.linkItem(at: sample, to: folder.appendingPathComponent(String(format: "%03d.jpg", i)))
+            }
+            let cat = try Catalog(root: folder)
+            try cat.scan()
+            for asset in try cat.page(limit: 123) { try cat.mark(asset.id, .pending) }
+            return cat
+        }
+        let model = LibraryModel()
+        model.open(folder)
+        try await wait("boundary library loaded") { model.countReady && model.total == 123 }
+        model.change(.pending)
+        try await wait("pending page loaded") { model.countReady && model.media.count == 120 }
+        let items = try cat.page(model.selection, limit: 123)
+        model.view(items[119])
+        model.mark(.restore)
+        try await wait("a removed item does not skip the first item beyond the old page") {
+            model.viewed?.id == items[120].id && model.total == 122 && model.bookmark?.index == 119
+        }
+        model.returnToGrid()
+        model.close()
+        model.open(folder)
+        try await wait("reopen filtered scope") { model.countReady && model.selection.shelf == .pending }
+        model.resumeBookmark()
+        try await wait("resume exact boundary item") { model.viewed?.id == items[120].id }
+        model.undo()
+        try await wait("undo after restart restores removed item and focus") { model.viewed?.id == items[119].id }
+        model.close()
+        print("REVIEW_PAGE_BOUNDARY_AND_REOPEN PASS")
+    }
+
     @MainActor static func realDrive(_ path: String, model: LibraryModel, host: NSView, window: NSWindow) async throws {
         let root = URL(fileURLWithPath: path, isDirectory: true)
         model.open(root, access: .existingReadOnly)
@@ -220,6 +273,11 @@ private final class TestScrollEvent: NSEvent {
         guard let cat = model.catalog, !model.scanning, let table = outline(in: host) else {
             throw CarryError("Missing read-only sidebar")
         }
+        let pending = try cat.pendingOriginals()
+        for files in Dictionary(grouping: pending, by: \.folder).values {
+            guard try cat.originalURLs(for: files).count == files.count else { throw CarryError("Incomplete Finder selection") }
+        }
+        print("READ_ONLY_ORIGINAL_REVIEW", pending.count, "files matched their original locations")
         let roots = try cat.childFolders(limit: 128)
         guard roots.count >= 2 else { throw CarryError("Test requires two drive folders") }
         let nested = try cat.childFolders(of: roots[0], limit: 16)
@@ -254,6 +312,10 @@ private final class TestScrollEvent: NSEvent {
         print("READ_ONLY_DRIVE_MOUSE PASS")
     }
     @MainActor static func main() {
+        setbuf(stdout, nil)
+        for key in [ViewerDefaults.clickToMark, ViewerDefaults.autoplay, ViewerDefaults.resumeVideo] {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let args = CommandLine.arguments
@@ -261,7 +323,7 @@ private final class TestScrollEvent: NSEvent {
         let out = URL(fileURLWithPath: args[2])
         let model = LibraryModel()
         observed = model
-        let host = NSHostingView(rootView: ShellView(model: model).environment(\.locale, Locale(identifier: "zh-Hans")))
+        let host = NSHostingView(rootView: ShellView(model: model).environment(\.locale, Locale(identifier: "zh-Hans")).environment(\.scenePhase, .active))
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1090, height: 710), styleMask: [.titled, .closable, .resizable],
             backing: .buffered, defer: false)
@@ -324,6 +386,17 @@ private final class TestScrollEvent: NSEvent {
                     try await wait("resume current photo") { model.viewed?.id == item.id }
                 }
                 print("PREVIEW_TRACKPAD_BOTH_DIRECTIONS PASS")
+                UserDefaults.standard.set(true, forKey: ViewerDefaults.clickToMark)
+                try await Task.sleep(for: .milliseconds(350))
+                guard let preview = anchor(in: host) else { throw CarryError("Missing preview") }
+                try click(NSPoint(x: preview.bounds.midX, y: preview.bounds.midY), table: preview, window: window)
+                try await wait("opt-in click marks only presented photo") {
+                    model.undoSteps == 1 && model.viewed?.id != item.id && (try? model.catalog?.asset(id: item.id)?.review) == "pending"
+                }
+                model.undo()
+                try await wait("undo exact click target") { model.undoSteps == 0 && model.viewed?.id == item.id }
+                UserDefaults.standard.removeObject(forKey: ViewerDefaults.clickToMark)
+                print("CLICK_TO_MARK_AND_UNDO PASS")
                 model.returnToGrid()
                 guard let table = outline(in: host) else { throw CarryError("Native outline missing") }
                 for size in [NSSize(width: 1090, height: 710), NSSize(width: 810, height: 520), NSSize(width: 650, height: 450)] {
@@ -410,9 +483,15 @@ private final class TestScrollEvent: NSEvent {
                 print("RECENT_AND_FOLDER_DROP PASS")
                 print("SCANNING_MOUSE PASS")
                 fflush(stdout)
+                try await pageBoundary(source, beside: root)
                 if let path = ProcessInfo.processInfo.environment["PHOTOCARRY_UI_READONLY_ROOT"] {
                     try await realDrive(path, model: model, host: host, window: window)
                 }
+                let demo = try Catalog(root: root)
+                var coast = Selection()
+                coast.folder = "海岸"
+                for item in try demo.page(coast, limit: 2) { try demo.mark(item.id, .pending) }
+                try await captureReview(demo, in: out)
                 print("UI_SMOKE PASS welcome gallery viewer keyboard-D undo-position folder-search FSEvents close")
                 exit(0)
             } catch {

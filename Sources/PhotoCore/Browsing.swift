@@ -165,15 +165,14 @@ extension Catalog {
     // Resolve shortcuts by primary key and exclude originals already in the subtree.
     private func externalLinks(_ folder: String) -> (from: String, args: [SQL]) {
         let bounds: [SQL] = [.text(folder + "/"), .text(folder + "0")]
+        let targets = externalTargetPaths(folder)
         let from = """
-             FROM (SELECT DISTINCT coalesce(b.owner,b.id) AS id FROM folder_links l
-                CROSS JOIN assets b ON b.path=l.target
-                WHERE (l.folder=? OR (l.folder>=? AND l.folder<?))
-                AND (b.owner IS NOT NULL OR b.path<? OR b.path>=?)) link
+             FROM (SELECT DISTINCT coalesce(b.owner,b.id) AS id FROM (\(targets.query)) l
+                CROSS JOIN assets b ON b.path=l.target) link
              CROSS JOIN assets a ON a.id=link.id
              WHERE a.owner IS NULL AND a.kind!='sidecar' AND a.missing=0 AND (a.path<? OR a.path>=?)
             """
-        return (from, [.text(folder)] + bounds + bounds + bounds)
+        return (from, targets.args + bounds)
     }
 
     private func folderPage(_ folder: String, order: Order, offset: Int, limit: Int, links: Bool, connection: Database) throws -> [Asset] {

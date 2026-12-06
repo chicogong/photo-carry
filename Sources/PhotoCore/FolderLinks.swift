@@ -18,15 +18,23 @@ extension Catalog {
         }
     }
 
+    // Filter internal targets before looking up each original. A companion inside the
+    // subtree can still belong to a primary that was subsequently moved outside it.
+    func externalTargetPaths(_ folder: String) -> (query: String, args: [SQL]) {
+        let bounds: [SQL] = [.text(folder + "/"), .text(folder + "0")]
+        return ("""
+            SELECT l.target FROM folder_links l WHERE (l.folder=? OR (l.folder>=? AND l.folder<?))
+            AND (l.target<? OR l.target>=? OR l.target IN (
+                SELECT part.path FROM assets part INDEXED BY asset_owner
+                CROSS JOIN assets parent ON parent.id=part.owner
+                WHERE part.owner IS NOT NULL AND part.path>=? AND part.path<? AND (parent.path<? OR parent.path>=?)))
+            """, [.text(folder)] + bounds + bounds + bounds + bounds)
+    }
+
     func hasFolderLinks(_ folder: String?) throws -> Bool {
         guard let folder, !folder.isEmpty else { return false }
-        let range: [SQL] = [.text(folder + "/"), .text(folder + "0")]
-        return try !linkDB.run(
-            """
-            SELECT 1 FROM folder_links WHERE (folder=? OR (folder>=? AND folder<?))
-            AND (target<? OR target>=?) LIMIT 1
-            """, [.text(folder)] + range + range
-        ).isEmpty
+        let targets = externalTargetPaths(folder)
+        return try !linkDB.run(targets.query + " LIMIT 1", targets.args).isEmpty
     }
 
     /// Resolve file links lexically. Reading the original still goes through sourceURL's directory and file checks.

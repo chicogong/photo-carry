@@ -211,3 +211,28 @@ import Testing
     scope.folder = "A"
     #expect(try catalog.count(scope) == 1196)
 }
+
+@Test func linkToLocalCompanionCanRevealPrimaryOutsideTheSelectedFolder() throws {
+    let f = try Fixture()
+    defer { f.remove() }
+    try f.put("原片/A.jpg")
+    try f.put("整理/A.xmp", Data("edit".utf8))
+    try f.put("整理/B.jpg")
+    let cat = try Catalog(root: f.url)
+    try cat.scan()
+    // A known Apple Photos companion can retain its owner after one file is relocated.
+    let primary = try #require(try cat.page().first { $0.folder == "原片" })
+    try cat.db.run("UPDATE assets SET owner=? WHERE path='整理/A.xmp'", [.text(primary.id)])
+    try cat.db.run("INSERT INTO folder_links VALUES('整理','整理/A.xmp'),('整理','整理/B.jpg')")
+    for reader in [cat, try Catalog(root: f.url, access: .existingReadOnly)] {
+        var s = Selection()
+        s.folder = "整理"
+        for order in Order.allCases {
+            s.order = order
+            let items = try reader.page(s)
+            #expect(items.count == 2 && items.contains { $0.id == primary.id })
+            #expect(try reader.count(s) == 2)
+            #expect(try reader.position(id: primary.id, in: s) == items.firstIndex { $0.id == primary.id })
+        }
+    }
+}
