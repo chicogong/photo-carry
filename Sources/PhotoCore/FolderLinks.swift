@@ -27,7 +27,7 @@ extension Catalog {
             AND (l.target<? OR l.target>=? OR l.target IN (
                 SELECT part.path FROM assets part INDEXED BY asset_owner
                 CROSS JOIN assets parent ON parent.id=part.owner
-                WHERE part.owner IS NOT NULL AND part.path>=? AND part.path<? AND (parent.path<? OR parent.path>=?)))
+                WHERE part.owner IS NOT NULL AND part.missing=0 AND part.path>=? AND part.path<? AND (parent.path<? OR parent.path>=?)))
             """, [.text(folder)] + bounds + bounds + bounds + bounds)
     }
 

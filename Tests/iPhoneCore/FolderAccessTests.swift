@@ -1,7 +1,41 @@
 import XCTest
 import PhotoCarry
+import ImageIO
 
 final class FolderAccessTests: XCTestCase {
+    func testOpenedCloudCaptureDateAndReplacedPendingOriginal() async throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let folder = base.appendingPathComponent("media", isDirectory: true)
+        let cache = base.appendingPathComponent("cache", isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: base) }
+        let sample = try XCTUnwrap(Bundle.main.resourceURL).appendingPathComponent("Samples/山野/山脊晨光.jpg")
+        let url = folder.appendingPathComponent("same.jpg")
+        let image = try XCTUnwrap(CGImageSourceCreateWithURL(sample as CFURL, nil))
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, "public.jpeg" as CFString, 1, nil))
+        CGImageDestinationAddImageFromSource(destination, image, 0,
+            [kCGImagePropertyExifDictionary: [kCGImagePropertyExifDateTimeOriginal: "2012:02:10 13:00:00"]] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        let cloud = try Catalog(root: folder, source: .iCloudDrive, cacheDirectory: cache)
+        try cloud.scan()
+        _ = try await cloud.preparePreview("same.jpg")
+        XCTAssertEqual(try cloud.months(Selection()), ["2012-02"])
+
+        let disk = try Catalog.openSelected(folder)
+        try disk.scan()
+        let old = try XCTUnwrap(disk.page().first)
+        try disk.mark(old.id, .pending)
+        try fm.moveItem(at: url, to: base.appendingPathComponent("old.jpg"))
+        try fm.copyItem(at: sample, to: url)
+        try disk.scan()
+        let replacement = try XCTUnwrap(disk.page().first)
+        XCTAssertNotEqual(old.id, replacement.id)
+        XCTAssertTrue(try disk.pendingOriginals().isEmpty)
+        XCTAssertEqual(try disk.asset(id: old.id)?.review, "pending")
+        XCTAssertEqual(try Data(contentsOf: url), try Data(contentsOf: sample))
+    }
+
     func testCloudInventoryAndPortableReopen() async throws {
         let fm = FileManager.default
         let scratch = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)

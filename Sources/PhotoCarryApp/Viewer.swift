@@ -213,8 +213,16 @@ struct Viewer: View {
             videoDetails = []
             let id = item.id
             do {
-                let url = try await catalog.preparePreview(item.relativePath)
+                guard !item.missing else { throw CarryError("原件已移走。请接回原件并刷新索引。") }
+                let url = try await catalog.preparePreview(item.relativePath, assetID: id)
                 guard !Task.isCancelled, model.viewed?.id == id else { return }
+                if catalog.source.isCloud, var updated = try await offMain({ try catalog.asset(id: id) }) {
+                    guard !Task.isCancelled, let active = model.viewed, active.id == id else { return }
+                    updated.favorite = active.favorite
+                    updated.review = active.review
+                    if active != updated { model.viewed = updated }
+                }
+                let openedItem = model.viewed ?? item
                 source = url
                 if item.size < 0 {
                     openedSize = try? await offMain { (try url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) }
@@ -229,24 +237,24 @@ struct Viewer: View {
                     }
                     guard !Task.isCancelled, model.viewed?.id == id else { return }
                     readyID = id
-                    await playback.open(movie, item: item, library: catalog.info.libraryId,
+                    await playback.open(movie, item: openedItem, library: catalog.info.libraryId,
                         autoplay: autoplay && scenePhase != .background, remember: rememberVideo)
                     guard !Task.isCancelled, model.viewed?.id == id else { return }
                     let details = await Self.summary(for: movie, track: track)
                     guard !Task.isCancelled, model.viewed?.id == id else { return }
                     videoDetails = details
                 } else {
-                    let image = await Thumbnails.shared.image(item, in: catalog, pixels: previewPixels, openedByUser: true)
+                    let image = await Thumbnails.shared.image(openedItem, in: catalog, pixels: previewPixels, openedByUser: true)
                     guard !Task.isCancelled, model.viewed?.id == id else { return }
                     guard let image else { throw CarryError("系统无法解码此图像。文件内容可能损坏，或编码不受支持。") }
                     photo = image
                     readyID = id
                 }
-                if catalog.source.isCloud { _ = await Thumbnails.shared.image(item, in: catalog, openedByUser: true) }
+                if catalog.source.isCloud { _ = await Thumbnails.shared.image(openedItem, in: catalog, openedByUser: true) }
             } catch {
                 guard !Task.isCancelled, model.viewed?.id == id else { return }
                 problem = error.localizedDescription
-                if !catalog.source.isCloud, source == nil {
+                if !item.missing, !catalog.source.isCloud, source == nil {
                     let original = try? await offMain { try catalog.sourceURL(item.relativePath) }
                     if !Task.isCancelled, model.viewed?.id == id { source = original }
                 }

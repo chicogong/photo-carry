@@ -297,3 +297,114 @@ struct Fixture {
     #expect(throws: CarryError.self) { try cat.originalURLs(for: local) }
     #expect(try Data(contentsOf: a) == Fixture.jpeg && Data(contentsOf: b) == Fixture.jpeg)
 }
+
+@Test func reviewedOriginalSurvivesReplacementAtSamePath() throws {
+    let library = try Fixture(), outside = try Fixture()
+    defer { library.remove(); outside.remove() }
+    let url = try library.put("A/same.jpg")
+    let catalog = try Catalog(root: library.url)
+    try catalog.scan()
+    let old = try #require(try catalog.page().first)
+    try catalog.mark(old.id, .favorite)
+    try catalog.mark(old.id, .pending)
+    let links = try catalog.reviewFolder(.pending)
+    let displayed = try catalog.pendingOriginals()
+    let original = outside.url.appendingPathComponent("saved.jpg")
+    try library.fm.moveItem(at: url, to: original)
+    var replacement = Fixture.jpeg
+    replacement[replacement.count / 2] ^= 1
+    try library.put("A/same.jpg", replacement)
+    try library.fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: old.modified)], ofItemAtPath: url.path)
+    #expect(throws: CarryError.self) { try catalog.originalURLs(for: displayed) }
+    try catalog.scan(folders: ["A"], changedOnly: true)
+    try catalog.scan(rebuild: true)
+    let current = try #require(try catalog.page().first)
+    #expect(current.id != old.id && current.review.isEmpty && !current.favorite)
+    #expect(try catalog.pendingOriginals().isEmpty)
+    #expect(try catalog.asset(id: old.id)?.missing == true)
+    #expect(try catalog.asset(id: old.id)?.review == "pending")
+    #expect(try library.fm.contentsOfDirectory(atPath: links.path).isEmpty)
+    var folder = Selection()
+    folder.folder = "A"
+    #expect(try catalog.page(folder).map(\.id) == [current.id])
+    let backup = try catalog.backup()
+    let restoredCopy = try Fixture()
+    defer { restoredCopy.remove() }
+    try restoredCopy.put("A/same.jpg", replacement)
+    let marker = ".photocarry/library.json"
+    try restoredCopy.put(marker, Data(contentsOf: library.url.appendingPathComponent(marker)))
+    try restoredCopy.fm.copyItem(at: backup, to: restoredCopy.url.appendingPathComponent(".photocarry/catalog.sqlite"))
+    let copy = try Catalog(root: restoredCopy.url, access: .existingReadOnly)
+    #expect(try copy.pendingOriginals().isEmpty)
+    #expect(try copy.asset(id: old.id)?.missing == true)
+    #expect(try copy.page(folder).map(\.id) == [current.id])
+    #expect(try Data(contentsOf: copy.sourceURL("A/same.jpg")) == replacement)
+    let restored = library.url.appendingPathComponent("A/returned.jpg")
+    try library.fm.moveItem(at: original, to: restored)
+    try catalog.scan()
+    #expect(try catalog.asset(id: old.id)?.relativePath == "A/returned.jpg")
+    #expect(try catalog.originalURLs(for: catalog.pendingOriginals()).map(\.lastPathComponent) == ["returned.jpg"])
+    #expect(try Data(contentsOf: restored) == Fixture.jpeg)
+    #expect(try Data(contentsOf: url) == replacement)
+}
+
+@Test func interruptedExportsReserveDistinctNamesAcrossReopen() async throws {
+    let f = try Fixture()
+    defer { f.remove() }
+    let first = try Catalog(root: f.url)
+    await #expect(throws: CarryError.self) {
+        try await first.publish(device: "phone", local: "A", resource: "original", filename: "IMG.jpg", folder: "album") { _ in
+            throw CarryError("download interrupted")
+        }
+    }
+    let again = try Catalog(root: f.url)
+    let b = try await again.publish(device: "phone", local: "B", resource: "original", filename: "IMG.jpg", folder: "album") {
+        try Data([2]).write(to: $0)
+    }
+    let a = try await again.publish(device: "phone", local: "A", resource: "original", filename: "IMG.jpg", folder: "album") {
+        try Data([1]).write(to: $0)
+    }
+    #expect(a == "album/IMG.jpg" && b == "album/IMG (2).jpg")
+    #expect(try Data(contentsOf: again.sourceURL(a)) == Data([1]))
+    #expect(try Data(contentsOf: again.sourceURL(b)) == Data([2]))
+}
+
+@Test func unindexedReadOnlyLibraryReopensWithSameIdentity() throws {
+    let f = try Fixture()
+    defer { f.remove() }
+    try f.put("one.jpg")
+    try f.fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: f.url.path)
+    defer { try? f.fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: f.url.path) }
+    let first = try Catalog.openSelected(f.url)
+    try #require(first.readOnly && first.transient)
+    try Catalog.verifyLocation(f.url, id: first.info.libraryId)
+    let second = try Catalog.openSelected(f.url, access: .existing)
+    #expect(second.readOnly && second.transient && second.info.libraryId == first.info.libraryId)
+    try second.scan()
+    #expect(try second.count() == 1)
+    #expect(!f.fm.fileExists(atPath: f.url.appendingPathComponent(".photocarry").path))
+}
+
+@Test func legacyConflictingExportJobRecoversWithoutChangingPublishedBytes() async throws {
+    let f = try Fixture()
+    defer { f.remove() }
+    let catalog = try Catalog(root: f.url)
+    let published = try await catalog.publish(device: "D", local: "B", resource: "r", filename: "IMG.jpg", folder: "A") {
+        try Data([2]).write(to: $0)
+    }
+    // The old allocator could leave this unfinished job pointing at B's completed export.
+    try catalog.db.run("INSERT INTO export_jobs(device,local,resource,path,originalName) VALUES('D','A','r',?,'IMG.jpg')",
+        [.text(published)])
+    let before = try f.inventory()
+    let recovered = try await catalog.publish(device: "D", local: "A", resource: "r", filename: "IMG.jpg", folder: "B") {
+        try Data([1]).write(to: $0)
+    }
+    #expect(recovered == "A/IMG (2).jpg")
+    let after = try f.inventory()
+    #expect(before.allSatisfy { after[$0.key] == $0.value })
+    #expect(try Data(contentsOf: catalog.sourceURL(recovered)) == Data([1]))
+    let retry = try await catalog.publish(device: "D", local: "A", resource: "r", filename: "IMG.jpg", folder: "B") { _ in
+        throw CarryError("unexpected second publication")
+    }
+    #expect(retry == recovered)
+}

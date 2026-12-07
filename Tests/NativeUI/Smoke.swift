@@ -269,6 +269,40 @@ private final class TestScrollEvent: NSEvent {
         print("REVIEW_PAGE_BOUNDARY_AND_REOPEN PASS")
     }
 
+    @MainActor static func readOnlyRecent(_ sample: URL, beside root: URL) async throws {
+        let fm = FileManager.default
+        let folder = root.deletingLastPathComponent().appendingPathComponent("只读近期图库", isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        try fm.copyItem(at: sample, to: folder.appendingPathComponent("sample.jpg"))
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+        let model = LibraryModel()
+        model.open(folder)
+        try await wait("unindexed read-only library and its bookmark") {
+            model.catalog?.transient == true && model.total == 1 && model.recents.first?.id == model.catalog?.info.libraryId
+                && model.recents.first?.bookmark.isEmpty == false
+        }
+        let recent = model.recents[0]
+        model.close()
+        model.reopen(recent)
+        try await wait("reopen unindexed read-only library") { model.catalog?.info.libraryId == recent.id && model.total == 1 }
+        model.close()
+        var legacy = RecentLibrary(id: UUID(), name: recent.name, bookmark: recent.bookmark, path: recent.path, source: .portable)
+        model.recents = [legacy]
+        model.reopen(legacy)
+        try await wait("upgrade legacy transient bookmark") {
+            model.catalog?.info.libraryId == recent.id && model.total == 1 && model.recents.map(\.id) == [recent.id]
+        }
+        model.close()
+        legacy.bookmark = Data()
+        model.reopen(legacy)
+        try await wait("reject an unverified legacy path") { model.catalog == nil && model.error != nil }
+        guard !fm.fileExists(atPath: folder.appendingPathComponent(".photocarry").path) else {
+            throw CarryError("Read-only recent created a persistent catalog")
+        }
+        print("READ_ONLY_RECENT_AND_LEGACY_BOOKMARK PASS")
+    }
+
     @MainActor static func realDrive(_ path: String, model: LibraryModel, host: NSView, window: NSWindow) async throws {
         let root = URL(fileURLWithPath: path, isDirectory: true)
         model.open(root, access: .existingReadOnly)
@@ -489,6 +523,7 @@ private final class TestScrollEvent: NSEvent {
                 print("SCANNING_MOUSE PASS")
                 fflush(stdout)
                 try await pageBoundary(source, beside: root)
+                try await readOnlyRecent(source, beside: root)
                 if let path = ProcessInfo.processInfo.environment["PHOTOCARRY_UI_READONLY_ROOT"] {
                     try await realDrive(path, model: model, host: host, window: window)
                 }

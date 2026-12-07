@@ -51,7 +51,6 @@ final class PhoneGalleryTests: XCTestCase {
         // Tap where the control is actually drawn after reconstructing the library view.
         let frame = options.frame
         let origin = app.coordinate(withNormalizedOffset: .zero)
-        print("REOPEN_HIT options=\(options.isHittable) photo=\(app.buttons["暮色灯塔.jpg"].isHittable) tabs=\(app.tabBars.buttons["整理"].isHittable)")
         attach(app, "重开后的文件夹")
         origin.withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
         app.buttons["设置"].tap()
@@ -71,9 +70,14 @@ final class PhoneGalleryTests: XCTestCase {
             XCTAssertTrue(open.waitForExistence(timeout: 10))
             open.tap()
             let cancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["取消", "Cancel", "关闭", "Close"])).firstMatch
-            XCTAssertTrue(cancel.waitForExistence(timeout: 12), app.debugDescription)
+            // Files starts its document provider out of process on a fresh simulator.
+            guard cancel.waitForExistence(timeout: 30) else {
+                XCTFail("系统文件选择器未就绪。\n" + app.debugDescription)
+                return
+            }
             attach(app, title)
             cancel.tap()
+            XCTAssertTrue(cancel.waitForNonExistence(timeout: 10))
         }
     }
 

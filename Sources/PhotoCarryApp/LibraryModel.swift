@@ -21,6 +21,7 @@ struct RecentLibrary: Codable, Identifiable {
     var bookmark: Data
     var path: String? = nil
     var source: FolderSource? = nil
+    var transient: Bool? = nil
 }
 
 @MainActor final class LibraryModel: ObservableObject {
@@ -132,7 +133,8 @@ struct RecentLibrary: Codable, Identifiable {
     private let readOnlySession: Bool
     init(readOnly: Bool = false) { readOnlySession = readOnly }
 
-    func open(_ url: URL, access requested: Catalog.Access = .openOrCreate, expectedID: UUID? = nil, source: FolderSource? = nil) {
+    func open(_ url: URL, access requested: Catalog.Access = .openOrCreate, expectedID: UUID? = nil,
+        source: FolderSource? = nil, replacingRecentID: UUID? = nil) {
         guard !migrating else { return }
         let access: Catalog.Access = readOnlySession ? .existingReadOnly
             : (expectedID != nil && requested == .openOrCreate ? .existing : requested)
@@ -169,7 +171,7 @@ struct RecentLibrary: Codable, Identifiable {
                         }
                     }
                 #endif
-                if access != .existingReadOnly { Task { await remember(url, cat: cat) } }
+                if access != .existingReadOnly { Task { await remember(url, cat: cat, replacing: replacingRecentID) } }
                 guard catalog === cat else { return }
                 let stored = UserDefaults.standard.string(forKey: locationKey) ?? "all|"
                 let parts = stored.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
@@ -187,17 +189,17 @@ struct RecentLibrary: Codable, Identifiable {
             }
         }
     }
-    private func remember(_ url: URL, cat: Catalog) async {
+    private func remember(_ url: URL, cat: Catalog, replacing oldID: UUID?) async {
         guard catalog === cat else { return }
         #if os(macOS)
             let options: URL.BookmarkCreationOptions = [.withSecurityScope]
         #else
             let options: URL.BookmarkCreationOptions = [.minimalBookmark]
         #endif
-        let old = recents.first { $0.id == cat.info.libraryId }
-        recents.removeAll { $0.id == cat.info.libraryId }
+        let old = recents.first { $0.id == cat.info.libraryId || $0.id == oldID }
+        recents.removeAll { $0.id == cat.info.libraryId || $0.id == oldID }
         recents.insert(RecentLibrary(id: cat.info.libraryId, name: cat.info.libraryName, bookmark: old?.bookmark ?? Data(),
-            path: url.path, source: cat.source), at: 0)
+            path: url.path, source: cat.source, transient: cat.transient), at: 0)
         recents = Array(recents.prefix(12))
         saveRecents()
         let data = try? await offMain(priority: .utility) {
@@ -219,7 +221,7 @@ struct RecentLibrary: Codable, Identifiable {
         opening = true
         Task {
             do {
-                let url = try await offMain {
+                let (url, id) = try await offMain {
                     #if os(macOS)
                     let options: [URL.BookmarkResolutionOptions] = [[.withSecurityScope, .withoutUI, .withoutMounting], [.withoutUI, .withoutMounting]]
                     #else
@@ -227,18 +229,25 @@ struct RecentLibrary: Codable, Identifiable {
                     #endif
                     var stale = false
                     for option in options where !recent.bookmark.isEmpty {
-                        if let url = try? URL(resolvingBookmarkData: recent.bookmark, options: option, relativeTo: nil,
-                            bookmarkDataIsStale: &stale), (try? Catalog.verifyLocation(url, id: recent.id, source: recent.source ?? .portable)) != nil { return url }
+                        guard let url = try? URL(resolvingBookmarkData: recent.bookmark, options: option,
+                            relativeTo: nil, bookmarkDataIsStale: &stale) else { continue }
+                        if (try? Catalog.verifyLocation(url, id: recent.id, source: recent.source ?? .portable)) != nil {
+                            return (url, recent.id)
+                        }
+                        // Older releases saved a random ID for a memory-only catalog. Only a resolved
+                        // bookmark to the original read-only folder may upgrade that record.
+                        if recent.transient == nil, !stale, recent.source != .iCloudDrive,
+                            let id = try? Catalog.unindexedReadOnlyID(at: url) { return (url, id) }
                     }
                     if let path = recent.path {
                         let url = URL(fileURLWithPath: path, isDirectory: true)
                         try Catalog.verifyLocation(url, id: recent.id, source: recent.source ?? .portable)
-                        return url
+                        return (url, recent.id)
                     }
                     throw CarryError("请接入「\(recent.name)」所在的硬盘，或从“打开图库”重新选择原目录。")
                 }
                 guard openingToken == token else { return }
-                open(url, expectedID: recent.id, source: recent.source)
+                open(url, expectedID: id, source: recent.source, replacingRecentID: recent.id)
             } catch {
                 if openingToken == token { opening = false; self.error = error.localizedDescription }
             }
@@ -667,6 +676,7 @@ struct RecentLibrary: Codable, Identifiable {
         selectedID = viewed.id
         scrollRequest = ScrollRequest(id: viewed.id, revealOnly: true)
         persist()
+        if catalog?.source.isCloud == true { reload() }
     }
 
     func resumeBookmark() {

@@ -105,6 +105,44 @@ public struct LocationPrefs: Codable, Sendable, Equatable {
 public enum ReviewAction: String { case favorite, pending, keep, restore }
 
 extension Catalog {
+    static func prepareMediaTotals(_ db: Database, writable: Bool) throws -> Bool {
+        let exists = "SELECT 1 FROM sqlite_master WHERE name='media_totals' AND type='table'"
+        if try !db.run(exists).isEmpty { return true }
+        guard writable else { return false }
+        try db.transaction {
+            if try !db.run(exists).isEmpty { return }
+            // SQLite maintains these counts in the writer's transaction, including writes by older clients.
+            try db.script("""
+                CREATE TABLE media_totals(missing INTEGER,kind TEXT,total INTEGER NOT NULL,PRIMARY KEY(missing,kind)) WITHOUT ROWID;
+                INSERT INTO media_totals SELECT missing,kind,count(*) FROM assets
+                    WHERE owner IS NULL AND kind!='sidecar' GROUP BY missing,kind;
+                CREATE TRIGGER media_totals_insert AFTER INSERT ON assets WHEN NEW.owner IS NULL AND NEW.kind!='sidecar' BEGIN
+                    INSERT INTO media_totals VALUES(NEW.missing,NEW.kind,1) ON CONFLICT(missing,kind) DO UPDATE SET total=total+1;
+                END;
+                CREATE TRIGGER media_totals_delete AFTER DELETE ON assets WHEN OLD.owner IS NULL AND OLD.kind!='sidecar' BEGIN
+                    UPDATE media_totals SET total=total-1 WHERE missing=OLD.missing AND kind=OLD.kind;
+                END;
+                CREATE TRIGGER media_totals_update AFTER UPDATE OF missing,kind,owner ON assets
+                WHEN OLD.missing!=NEW.missing OR OLD.kind!=NEW.kind OR (OLD.owner IS NULL)!=(NEW.owner IS NULL) BEGIN
+                    UPDATE media_totals SET total=total-1 WHERE OLD.owner IS NULL AND OLD.kind!='sidecar'
+                        AND missing=OLD.missing AND kind=OLD.kind;
+                    INSERT INTO media_totals SELECT NEW.missing,NEW.kind,1 WHERE NEW.owner IS NULL AND NEW.kind!='sidecar'
+                        ON CONFLICT(missing,kind) DO UPDATE SET total=total+1;
+                END;
+                """)
+        }
+        return true
+    }
+    private func totalQuery(for s: Selection) -> String? {
+        guard hasMediaTotals, s.folder?.isEmpty != false, s.search.isEmpty, s.month.isEmpty else { return nil }
+        let base = "SELECT coalesce(sum(total),0) FROM media_totals WHERE "
+        switch s.shelf {
+        case .all: return base + "missing=0"
+        case .videos: return base + "missing=0 AND kind='video'"
+        case .missing: return base + "missing=1"
+        default: return nil
+        }
+    }
     private var fields: String {
         "a.id,a.path,a.folder,a.name,a.kind,a.size,a.mtime,a.taken,a.lat,a.lon,coalesce(f.favorite,0),coalesce(f.review,''),a.missing"
     }
@@ -123,7 +161,7 @@ extension Catalog {
             if links {
                 terms.append("""
                     a.id IN (SELECT id FROM assets WHERE path>=? AND path<? UNION
-                        SELECT coalesce(b.owner,b.id) FROM folder_links l JOIN assets b ON b.path=l.target
+                        SELECT coalesce(b.owner,b.id) FROM folder_links l JOIN assets b ON b.path=l.target AND b.missing=0
                         WHERE l.folder=? OR (l.folder>=? AND l.folder<?))
                     """)
                 args += range + [.text(folder)] + range
@@ -168,7 +206,7 @@ extension Catalog {
         let targets = externalTargetPaths(folder)
         let from = """
              FROM (SELECT DISTINCT coalesce(b.owner,b.id) AS id FROM (\(targets.query)) l
-                CROSS JOIN assets b ON b.path=l.target) link
+                CROSS JOIN assets b ON b.path=l.target AND b.missing=0) link
              CROSS JOIN assets a ON a.id=link.id
              WHERE a.owner IS NULL AND a.kind!='sidecar' AND a.missing=0 AND (a.path<? OR a.path>=?)
             """
@@ -185,7 +223,7 @@ extension Catalog {
         func materialize(_ sql: String, _ args: [SQL]) throws -> [Asset] {
             let query =
                 "WITH page AS MATERIALIZED (" + sql + " ORDER BY " + sort + " LIMIT ? OFFSET ?) SELECT " + fields
-                + " FROM page JOIN assets a ON a.path=page.path LEFT JOIN flags f ON f.id=a.id ORDER BY " + finalOrder
+                + " FROM page JOIN assets a ON a.path=page.path AND a.missing=0 LEFT JOIN flags f ON f.id=a.id ORDER BY " + finalOrder
             return try connection.run(query, args + tail).map(Asset.init)
         }
         let base = "SELECT path,taken FROM assets INDEXED BY asset_folder_timeline WHERE " + visible
@@ -225,18 +263,36 @@ extension Catalog {
             return try folderPage(folder, order: s.order, offset: offset, limit: limit, links: links, connection: connection)
         }
         let (from, args) = predicate(s, links: links)
-        let ordering: String
+        let ordering: String, reverseOrder: String
         switch s.order {
-        case .newest: ordering = "a.taken DESC,a.path"
-        case .oldest: ordering = "a.taken ASC,a.path DESC"
-        case .name: ordering = "a.name COLLATE NOCASE,a.path"
+        case .newest: (ordering, reverseOrder) = ("a.taken DESC,a.path", "a.taken,a.path DESC")
+        case .oldest: (ordering, reverseOrder) = ("a.taken,a.path DESC", "a.taken DESC,a.path")
+        case .name: (ordering, reverseOrder) = ("a.name COLLATE NOCASE,a.path", "a.name COLLATE NOCASE DESC,a.path DESC")
+        }
+        if offset >= 1024, s.shelf != .missing, let total = totalQuery(for: s) {
+            let n = try connection.run(total)[0][0].integer
+            let backwards = Int64(offset) > n / 2
+            let index = from.replacingOccurrences(of: " LEFT JOIN flags f ON f.id=a.id", with: "")
+            var window = " LIMIT ? OFFSET ?"
+            var bounds: [SQL] = [.int(Int64(limit)), .int(Int64(offset))]
+            if backwards {
+                // Re-read the total inside this statement so a concurrent scan cannot shift the page.
+                window = " LIMIT (SELECT min(?,max(0,n-?)) FROM size) OFFSET (SELECT max(0,n-?-?) FROM size)"
+                bounds += [.int(Int64(offset)), .int(Int64(limit))]
+            }
+            // Walk only the nearer end of the ordering index. Read full rows and flags for the visible page.
+            let sql = "WITH size(n) AS MATERIALIZED (" + total + "), page AS MATERIALIZED (SELECT a.rowid AS ref"
+                + index + " ORDER BY " + (backwards ? reverseOrder : ordering) + window + ") SELECT " + fields
+                + " FROM page JOIN assets a ON a.rowid=page.ref LEFT JOIN flags f ON f.id=a.id ORDER BY " + ordering
+            return try connection.run(sql, args + bounds).map(Asset.init)
         }
         return try connection.run(
-            "SELECT " + fields + from + " ORDER BY " + ordering + " LIMIT ? OFFSET ?",
+            "SELECT " + fields + from + " ORDER BY " + ordering + (s.shelf == .missing ? ",a.id" : "") + " LIMIT ? OFFSET ?",
             args + [.int(Int64(min(max(0, limit), 1000))), .int(Int64(max(0, offset)))]
         ).map(Asset.init)
     }
     public func count(_ s: Selection = Selection()) throws -> Int {
+        if let sql = totalQuery(for: s) { return Int(try statistics.run(sql)[0][0].integer) }
         let links = try hasFolderLinks(s.folder)
         let connection = links && readOnly ? linkDB : statistics
         return try connection.cachedCount(s) { try fetchCount(s, links: links, connection: connection) }
@@ -251,9 +307,9 @@ extension Catalog {
             // Large top-level folders often contain almost the entire disk. Count their complement
             // in bounded index ranges and get the global total from the smaller month index.
             let outside = source + "folder<? UNION ALL SELECT 1" + source + "folder>? AND folder<? UNION ALL SELECT 1" + source + "folder>=?"
+            let global = totalQuery(for: Selection()) ?? ("SELECT count(*) FROM assets INDEXED BY asset_month WHERE " + visible)
             let sql = "WITH excluded AS MATERIALIZED (SELECT 1" + outside + " LIMIT 1025) "
-                + "SELECT (SELECT count(*) FROM assets INDEXED BY asset_month WHERE " + visible
-                + ") - count(*) FROM excluded HAVING count(*)<=1024"
+                + "SELECT (" + global + ") - count(*) FROM excluded HAVING count(*)<=1024"
             if let n = try statistics.run(sql, [bounds[0]] + bounds).first { return Int(n[0].integer) }
         }
         let rows = try statistics.run("SELECT count(*)" + source + "folder=? UNION ALL SELECT count(*)" + source + "folder>=? AND folder<?", bounds)
@@ -339,6 +395,7 @@ extension Catalog {
         let r = try statistics.run(
             """
             SELECT count(DISTINCT f.id),coalesce(sum(max(0,a.size)),0) FROM flags f JOIN assets a ON (a.id=f.id OR a.owner=f.id)
+            JOIN assets primaryAsset ON primaryAsset.id=f.id AND primaryAsset.missing=0
             WHERE f.review='pending' AND a.missing=0
             """
         ).first
@@ -460,6 +517,14 @@ extension Catalog {
                 .text(a.relativePath),
             ]
         }
-        return Int(try connection.run("SELECT count(*)" + from + " AND " + condition, args + values).first?[0].integer ?? 0)
+        var before = condition
+        var bounds = args + values
+        if selection.shelf == .missing {
+            let dateTie = selection.order == .name ? "" : " AND a.taken=?"
+            before = "(" + condition + " OR (a.path=? AND a.id<?" + dateTie + "))"
+            bounds += [.text(a.relativePath), .text(id)]
+            if selection.order != .name { bounds.append(.real(a.captureDate.timeIntervalSince1970)) }
+        }
+        return Int(try connection.run("SELECT count(*)" + from + " AND " + before, bounds).first?[0].integer ?? 0)
     }
 }

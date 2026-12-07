@@ -303,7 +303,7 @@ extension Catalog {
         func finish(_ inventory: DirectoryInventory, _ known: [String: Row]) throws {
             let args: [SQL] = [.text(run), .text(inventory.path)]
             try db.run(
-                "UPDATE assets SET seen=?,missing=0 WHERE folder=? AND (seen<>? OR missing!=0)", args + [.text(run)])
+                "UPDATE assets SET seen=? WHERE folder=? AND missing=0 AND seen<>?", args + [.text(run)])
             let present = Set(inventory.files.map(\.name))
             for name in known.keys where !present.contains(name) {
                 try db.run(
@@ -317,16 +317,27 @@ extension Catalog {
             try db.run("DELETE FROM scan_cursor WHERE folder=?", [.text(inventory.path)])
         }
         func knownFiles(_ folder: String) throws -> [String: Row] {
-            try db.run("SELECT name,size,mtime FROM assets WHERE folder=?", [.text(folder)]).reduce(into: [:]) {
+            try db.run("""
+                SELECT a.name,a.size,a.mtime,a.inode,h.size,h.sample FROM assets a
+                LEFT JOIN identity_hints h ON h.id=a.id WHERE a.folder=? AND a.missing=0
+                """, [.text(folder)]).reduce(into: [:]) {
                 $0[$1[0].string] = $1
             }
         }
         func index(_ files: ArraySlice<FileStamp>, _ known: [String: Row]) throws {
             for f in files {
-                if !force, let old = known[f.name], old[1].integer == f.size, abs(old[2].double - f.mtime) < 0.000001 {
-                    continue
+                var sample: String?
+                if let old = known[f.name] {
+                    // Eviction and metadata-only rebuilds must preserve metadata read in the cloud viewer.
+                    if source.isCloud && f.size < 0 { continue }
+                    if !source.isCloud, old[5] != .null, f.size == old[4].integer {
+                        sample = try Self.sample(f.url)
+                    }
+                    if (!force || source.isCloud), old[1].integer == f.size,
+                        abs(old[2].double - f.mtime) < 0.000001, (source.isCloud || old[3].string == f.inode),
+                        old[5] == .null || sample == old[5].string { continue }
                 }
-                try upsert(f, metadata: Metadata(date: f.mtime), run: run)
+                try upsert(f, metadata: Metadata(date: f.mtime), run: run, sample: sample)
                 if !source.isCloud, f.kind != .sidecar { try db.run("INSERT OR IGNORE INTO file_probe VALUES(?)", [.text(f.path)]) }
             }
             scanned += files.count
@@ -445,6 +456,7 @@ extension Catalog {
                 "DELETE FROM scan_job; DELETE FROM scan_cursor; DELETE FROM settings WHERE key IN ('shallowRun','scanFocus'); INSERT OR REPLACE INTO settings VALUES('inventoried','1');"
             )
         }
+        if !readOnly { try refreshReviewFolders() }
         progress(
             ScanProgress(
                 scanned: scanned, folder: "", finished: !readMetadata, warnings: warnings, directoriesChanged: true))
@@ -492,7 +504,7 @@ extension Catalog {
         while true {
             if cancelled() { throw CancellationError() }
             let rows = try db.run(
-                "SELECT q.path,a.folder,a.size,a.mtime,a.missing FROM file_probe q LEFT JOIN assets a ON a.path=q.path WHERE q.path>?"
+                "SELECT q.path,a.folder,a.size,a.mtime,a.missing FROM file_probe q LEFT JOIN assets a ON a.path=q.path AND a.missing=0 WHERE q.path>?"
                     + filter + " ORDER BY q.path LIMIT 32", [.text(last)] + bounds)
             if rows.isEmpty {
                 if changedFiles > 0 { throw CarryError("有 " + String(changedFiles) + " 个原件在读取时变化或无法访问。刷新索引后可继续。") }
@@ -522,15 +534,9 @@ extension Catalog {
                 for (r, m) in results {
                     if let m {
                         try db.run(
-                            "UPDATE assets SET taken=?,lat=?,lon=?,live=? WHERE path=? AND size=? AND mtime=?",
+                            "UPDATE assets SET taken=?,lat=?,lon=?,live=? WHERE path=? AND missing=0 AND size=? AND mtime=?",
                             [.real(m.date), m.latitude, m.longitude, .text(m.live), r[0], r[2], r[3]])
-                        if !m.live.isEmpty {
-                            try db.run(
-                                """
-                                UPDATE assets SET owner=(SELECT CASE WHEN count(*)=1 THEN min(id) END FROM assets WHERE folder=? AND live=? AND kind='photo' AND missing=0)
-                                WHERE folder=? AND live=? AND kind='video' AND id NOT IN (SELECT id FROM known_parts)
-                                """, [r[1], .text(m.live), r[1], .text(m.live)])
-                        }
+                        try pairLivePhoto(m.live, in: r[1].string)
                     }
                     try db.run("DELETE FROM file_probe WHERE path=?", [r[0]])
                 }
@@ -538,39 +544,79 @@ extension Catalog {
             progress(rows.last![1].string)
         }
     }
-    func upsert(_ f: FileStamp, metadata: Metadata?, run: String) throws {
-        guard let m = metadata else {
-            try db.run(
-                "UPDATE assets SET seen=?,missing=0,inode=? WHERE path=?", [.text(run), .text(f.inode), .text(f.path)])
-            return
+    func pairLivePhoto(_ live: String, in folder: String) throws {
+        guard !live.isEmpty else { return }
+        let pair: [SQL] = [.text(folder), .text(live)]
+        try db.run("""
+            UPDATE assets SET owner=(SELECT CASE WHEN count(*)=1 THEN min(id) END FROM assets WHERE folder=? AND live=? AND kind='photo' AND missing=0)
+            WHERE folder=? AND live=? AND kind='video' AND missing=0 AND id NOT IN (SELECT id FROM known_parts)
+            """, pair + pair)
+    }
+    @discardableResult func upsert(_ f: FileStamp, metadata m: Metadata, run: String, sample: String? = nil) throws -> String {
+        var fingerprint = sample
+        func matchesHint(size: SQL, hash: SQL) throws -> Bool {
+            guard hash != .null else { return true }
+            guard f.size == size.integer else { return false }
+            if fingerprint == nil { fingerprint = try Self.sample(f.url) }
+            return fingerprint == hash.string
         }
-        var id = try db.run("SELECT id FROM assets WHERE path=?", [.text(f.path)]).first?[0].string
+        let versions = try db.run("""
+            SELECT a.id,a.size,a.mtime,a.inode,a.missing,h.size,h.sample FROM assets a
+            LEFT JOIN identity_hints h ON h.id=a.id WHERE a.path=? ORDER BY a.missing,a.rowid DESC
+            """, [.text(f.path)])
+        var id = try versions.first { row in
+            if source.isCloud && (row[1].integer < 0 || f.size < 0) { return row[4].integer == 0 }
+            if !source.isCloud, f.inode != "0", row[3].string != "0", row[3].string != f.inode { return false }
+            if row[6] != .null { return try matchesHint(size: row[5], hash: row[6]) }
+            if f.inode != "0", row[3].string == f.inode { return true }
+            return row[1].integer == f.size && abs(row[2].double - f.mtime) < 0.000001
+        }?[0].string
+        if let current = versions.first, current[4].integer == 0, current[0].string != id {
+            // Keep the old ID, marks and migration links as a missing original. A pre-fix scan may
+            // already have overwritten its file stamp, but its recorded review fingerprint survives.
+            try db.run("""
+                UPDATE assets SET missing=1,inode=CASE WHEN inode=? THEN '0' ELSE inode END,
+                    size=coalesce((SELECT size FROM identity_hints WHERE id=assets.id),size),
+                    mtime=coalesce((SELECT mtime FROM identity_hints WHERE id=assets.id),mtime) WHERE id=?
+                """, [.text(f.inode), current[0]])
+        }
         if id == nil, f.inode != "0" {
-            let candidates = try db.run(
-                "SELECT id,path FROM assets WHERE inode=? AND size=? AND mtime=? LIMIT 2",
-                [.text(f.inode), .int(f.size), .real(f.mtime)])
-            if candidates.count == 1, let oldURL = try? sourceURL(candidates[0][1].string),
-                !Disk.fm.fileExists(atPath: oldURL.path)
-            {
-                id = candidates[0][0].string
-            } else if candidates.count == 1 {
-                let old = root.appendingPathComponent(candidates[0][1].string)
-                if !Disk.fm.fileExists(atPath: old.path) { id = candidates[0][0].string }
+            let candidates = try db.run("""
+                SELECT a.id,a.path,a.missing,h.size,h.sample FROM assets a LEFT JOIN identity_hints h ON h.id=a.id
+                WHERE a.inode=? AND a.size=? AND a.mtime=? AND a.path<>? LIMIT 2
+                """, [.text(f.inode), .int(f.size), .real(f.mtime), .text(f.path)])
+            if candidates.count == 1, let old = candidates.first,
+                try matchesHint(size: old[3], hash: old[4]) {
+                let previous = root.appendingPathComponent(old[1].string)
+                if old[2].integer != 0 || (try? Disk.node(previous)).map({ String($0.st_ino) }) != f.inode {
+                    id = old[0].string
+                }
             }
         }
         if id == nil, !source.isCloud {
             let candidates = try db.run(
                 """
-                SELECT a.id,a.path,h.sample FROM identity_hints h JOIN assets a ON a.id=h.id
-                WHERE h.size=? AND h.mtime BETWEEN ? AND ? LIMIT 8
-                """, [.int(f.size), .real(f.mtime - 0.001), .real(f.mtime + 0.001)])
+                SELECT a.id,a.path,h.sample,a.missing FROM identity_hints h JOIN assets a ON a.id=h.id
+                WHERE h.size=? AND h.mtime BETWEEN ? AND ? AND a.path<>? LIMIT 8
+                """, [.int(f.size), .real(f.mtime - 0.001), .real(f.mtime + 0.001), .text(f.path)])
             let missing = candidates.filter {
-                !Disk.fm.fileExists(atPath: root.appendingPathComponent($0[1].string).path)
+                $0[3].integer != 0 || !Disk.fm.fileExists(atPath: root.appendingPathComponent($0[1].string).path)
             }
             if candidates.count < 8, !missing.isEmpty, let sample = try? Self.sample(f.url) {
                 let matches = missing.filter { $0[2].string == sample }
                 if matches.count == 1 { id = matches[0][0].string }
             }
+        }
+        let resolved = id ?? UUID().uuidString
+        if !versions.isEmpty, !versions.contains(where: { $0[0].string == resolved }),
+            try db.run("PRAGMA user_version")[0][0].integer == 1 {
+            // Only a real path collision requires the new format. The caller holds a write transaction.
+            try db.script("""
+                DROP INDEX asset_path;
+                CREATE INDEX asset_path ON assets(path);
+                CREATE UNIQUE INDEX asset_present_path ON assets(path) WHERE missing=0;
+                PRAGMA user_version=2;
+                """)
         }
         try db.run(
             """
@@ -580,10 +626,11 @@ extension Catalog {
             lat=excluded.lat,lon=excluded.lon,live=excluded.live,missing=0,owner=NULL
             """,
             [
-                .text(id ?? UUID().uuidString), .text(f.path), .text(f.folder), .text(f.name), .text(f.stem),
+                .text(resolved), .text(f.path), .text(f.folder), .text(f.name), .text(f.stem),
                 .text(f.kind.rawValue), .int(f.size), .real(f.mtime), .text(f.inode), .text(run), .real(m.date),
                 m.latitude, m.longitude, .text(m.live),
             ])
+        return resolved
     }
     static func sample(_ url: URL) throws -> String {
         let file = try FileHandle(forReadingFrom: url)

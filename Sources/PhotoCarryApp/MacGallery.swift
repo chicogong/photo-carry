@@ -165,6 +165,7 @@
             }
             grid.sourceForItem = { [weak c] index in
                 guard let c, c.rows.indices.contains(index.item) else { return nil }
+                guard !c.rows[index.item].missing else { return nil }
                 return try? c.catalog.sourceURL(c.rows[index.item].relativePath)
             }
             grid.zoom = { [weak model] scale in

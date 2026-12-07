@@ -1,7 +1,31 @@
 import Foundation
+import ImageIO
 import Testing
 
 @testable import PhotoCore
+
+@Test func openedCloudPhotoUsesCaptureMonthAcrossRescans() async throws {
+    let f = try Fixture(), cache = try Fixture()
+    defer { f.remove(); cache.remove() }
+    let bytes = NSMutableData()
+    let destination = try #require(CGImageDestinationCreateWithData(bytes, "public.jpeg" as CFString, 1, nil))
+    let source = try #require(CGImageSourceCreateWithData(Fixture.jpeg as CFData, nil))
+    let exif = [kCGImagePropertyExifDateTimeOriginal: "2012:02:10 13:00:00"]
+    CGImageDestinationAddImageFromSource(destination, source, 0, [kCGImagePropertyExifDictionary: exif] as CFDictionary)
+    try #require(CGImageDestinationFinalize(destination))
+    let file = try f.put("date.jpg", bytes as Data)
+    try f.fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_794_744_000)], ofItemAtPath: file.path)
+    let before = try f.inventory()
+    let catalog = try Catalog(root: f.url, source: .iCloudDrive, cacheDirectory: cache.url)
+    try catalog.scan()
+    #expect(try catalog.months(Selection()) == ["2026-11"])
+    _ = try await catalog.preparePreview("date.jpg")
+    #expect(try catalog.months(Selection()) == ["2012-02"])
+    try catalog.scan(rebuild: true)
+    let reopened = try Catalog(root: f.url, access: .existing, source: .iCloudDrive, cacheDirectory: cache.url)
+    #expect(try reopened.months(Selection()) == ["2012-02"])
+    #expect(try f.inventory() == before)
+}
 
 @Test func cloudInventoryAndReviewLeaveOriginalsAlone() async throws {
     let source = try Fixture(), indexes = try Fixture()
