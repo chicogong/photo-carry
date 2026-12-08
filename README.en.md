@@ -30,7 +30,7 @@ The system player can autoplay videos and remember the playback position on each
 
 ## Install on Mac
 
-Download the Apple silicon ZIP, unzip it, and move `PhotoCarry.app` into Applications. The app requires macOS 27.2 or later and uses an ad hoc signature. If Gatekeeper blocks the first launch, verify the download and follow Apple’s Privacy & Security instructions to confirm its source. The release includes SHA-256 checksums. From the folder containing your downloads and `SHA256SUMS`, run `shasum -a 256 -c SHA256SUMS --ignore-missing`. [Release downloads and checksums](https://github.com/chicogong/photo-carry/releases/tag/v0.6.1) · [Apple's first-launch instructions](https://support.apple.com/en-us/102445)
+Download the Apple silicon ZIP, unzip it, and move `PhotoCarry.app` into Applications. The app requires macOS 27.2 or later. The package is signed ad hoc and has no Apple notarization, so Gatekeeper may block the first launch. Download `SHA256SUMS` into the same folder and run `shasum -a 256 -c SHA256SUMS --ignore-missing` to verify your file. Apple’s Privacy & Security instructions explain how to approve the first launch. [Release downloads and checksums](https://github.com/chicogong/photo-carry/releases/tag/v0.6.1) · [Apple's first-launch instructions](https://support.apple.com/en-us/102445)
 
 If the app is stored at the root of an indexed drive called T7, open it in read-only mode with `open -n "/Volumes/T7/PhotoCarry.app" --args --read-only`.
 

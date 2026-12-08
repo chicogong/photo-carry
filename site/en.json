@@ -41,7 +41,7 @@
   "install_title": "Get PhotoCarry",
   "release_label": "Release",
   "mac_title": "Mac",
-  "mac_install": "Download the ZIP, unzip it, and move PhotoCarry.app into Applications. The app uses an ad hoc signature.",
+  "mac_install": "Unzip the download and move PhotoCarry.app into Applications. This ad hoc signed build has no Apple notarization. Gatekeeper may block the first launch.",
   "mac_help": "First-launch help",
   "phone_title": "iPhone & iPad",
   "phone_requirement": "iOS or iPadOS 27.2 or later · Xcode 27.2+ on Mac",

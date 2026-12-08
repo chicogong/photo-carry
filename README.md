@@ -30,7 +30,7 @@
 
 ## 在 Mac 上安装
 
-下载 Apple 芯片版 ZIP，解压后将 `PhotoCarry.app` 放入「应用程序」并打开。需要 macOS 27.2 或更新版本。安装包使用临时签名。如果 macOS 拦截首次启动，可先核对下载文件，再按 Apple 的「隐私与安全性」指引确认来源。发布页附有 SHA-256 文件，下载到同一目录后可用 `shasum -a 256 -c SHA256SUMS --ignore-missing` 核对已下载的文件。[安装包与校验文件](https://github.com/chicogong/photo-carry/releases/tag/v0.6.1) · [Apple 首次打开说明](https://support.apple.com/zh-cn/102445)
+下载 Apple 芯片版 ZIP，解压后将 `PhotoCarry.app` 放入「应用程序」。需要 macOS 27.2 或更新版本。安装包使用临时签名，未经 Apple 公证。首次启动可能被 macOS 拦截。先将发布页的 `SHA256SUMS` 下载到同一目录，运行 `shasum -a 256 -c SHA256SUMS --ignore-missing` 核对下载文件，再按 Apple 的「隐私与安全性」指引确认是否打开。[安装包与校验文件](https://github.com/chicogong/photo-carry/releases/tag/v0.6.1) · [Apple 首次打开说明](https://support.apple.com/zh-cn/102445)
 
 ## 在 iPhone 上安装
 

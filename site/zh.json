@@ -41,7 +41,7 @@
   "install_title": "安装 PhotoCarry",
   "release_label": "正式版本",
   "mac_title": "Mac",
-  "mac_install": "下载 ZIP，解压后将 PhotoCarry.app 放入「应用程序」并打开。安装包使用本地临时签名。",
+  "mac_install": "下载 ZIP，解压后将 PhotoCarry.app 放入「应用程序」。这个临时签名版本未经 Apple 公证，首次打开时可能被 macOS 拦截。",
   "mac_help": "首次打开说明",
   "phone_title": "iPhone 和 iPad",
   "phone_requirement": "iOS / iPadOS 27.2 起 · Mac 端 Xcode 27.2 起",
