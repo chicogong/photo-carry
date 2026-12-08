@@ -1,6 +1,11 @@
 import XCTest
 
 final class PhoneGalleryTests: XCTestCase {
+    override func setUp() {
+        super.setUp()
+        continueAfterFailure = false
+    }
+
     func testBrowseReviewAndReopen() throws {
         let app = XCUIApplication()
         app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
@@ -9,10 +14,10 @@ final class PhoneGalleryTests: XCTestCase {
         XCTAssertTrue(app.buttons["打开 iCloud 云盘文件夹"].waitForExistence(timeout: 15))
         XCTAssertTrue(app.buttons["打开硬盘或本机文件夹"].exists)
         attach(app, "打开图库")
-        app.buttons["浏览示例"].tap()
+        openDemo(in: app)
 
         let movie = app.buttons["海岸短片.mov"]
-        XCTAssertTrue(movie.waitForExistence(timeout: 30))
+        XCTAssertTrue(movie.waitForExistence(timeout: 30), app.debugDescription)
         let navigationBar = app.navigationBars.firstMatch
         let firstRowInView = NSPredicate { _, _ in
             movie.isHittable && movie.frame.minY >= navigationBar.frame.maxY - 2
@@ -31,10 +36,11 @@ final class PhoneGalleryTests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 20), .completed)
         attach(app, "视频预览")
         app.buttons["收藏"].tap()
-        app.buttons["返回图库"].tap()
-        XCTAssertTrue(app.buttons["resume-position"].waitForExistence(timeout: 5))
+        returnToGallery(in: app)
         app.tabBars.buttons["整理"].tap()
-        app.buttons["收藏"].tap()
+        let favorites = app.buttons["收藏"]
+        XCTAssertTrue(favorites.wait(for: \.isHittable, toEqual: true, timeout: 10), app.debugDescription)
+        favorites.tap()
         XCTAssertTrue(movie.waitForExistence(timeout: 8))
         app.tabBars.buttons["文件夹"].tap()
         app.buttons["海岸"].tap()
@@ -61,13 +67,10 @@ final class PhoneGalleryTests: XCTestCase {
     }
 
     func testSwipeToBrowseReviewRestoreAndUndo() throws {
-        continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
         app.launch()
-        let demo = app.buttons["浏览示例"]
-        XCTAssertTrue(demo.waitForExistence(timeout: 12))
-        demo.tap()
+        openDemo(in: app)
         let folders = app.tabBars.buttons["文件夹"]
         XCTAssertTrue(folders.waitForExistence(timeout: 15))
         folders.tap()
@@ -131,9 +134,11 @@ final class PhoneGalleryTests: XCTestCase {
         app.buttons["撤销"].tap()
         expectPhoto(lake)
         expectReceipt("已撤销", lake)
-        app.buttons["返回图库"].tap()
+        returnToGallery(in: app)
         app.tabBars.buttons["整理"].tap()
-        app.buttons["待删除"].tap()
+        let pending = app.buttons["待删除"]
+        XCTAssertTrue(pending.wait(for: \.isHittable, toEqual: true, timeout: 10), app.debugDescription)
+        pending.tap()
         XCTAssertTrue(tile.waitForExistence(timeout: 8))
         tile.tap()
         expectPhoto(lamp)
@@ -169,6 +174,22 @@ final class PhoneGalleryTests: XCTestCase {
             cancel.tap()
             XCTAssertTrue(cancel.waitForNonExistence(timeout: 10))
         }
+    }
+
+    private func openDemo(in app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
+        let demo = app.buttons["浏览示例"]
+        XCTAssertTrue(demo.wait(for: \.isHittable, toEqual: true, timeout: 15), app.debugDescription, file: file, line: line)
+        demo.tap()
+        XCTAssertTrue(app.tabBars.buttons["图库"].waitForExistence(timeout: 45), app.debugDescription, file: file, line: line)
+    }
+
+    private func returnToGallery(in app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
+        let back = app.buttons["返回图库"]
+        back.tap()
+        // The tab bar is exposed to accessibility before the full-screen viewer finishes dismissing.
+        XCTAssertTrue(back.waitForNonExistence(timeout: 10), app.debugDescription, file: file, line: line)
+        let resume = app.buttons["resume-position"]
+        XCTAssertTrue(resume.wait(for: \.isHittable, toEqual: true, timeout: 10), app.debugDescription, file: file, line: line)
     }
 
     private func attach(_ app: XCUIApplication, _ name: String) {
