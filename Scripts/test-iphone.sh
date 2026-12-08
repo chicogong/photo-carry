@@ -3,19 +3,18 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 out="$PWD/dist/iphone"
 mkdir -p "$out"
-# Match a device type to an installed runtime, then test only on a new disposable simulator.
-match=$(xcrun simctl list devices available -j | python3 -c '
+# A clean runner can have the runtime installed without any pre-created phones.
+match=$(xcrun simctl list runtimes -j | python3 -c '
 import json, sys
-choices = []
-for runtime, devices in json.load(sys.stdin)["devices"].items():
-    if not runtime.endswith(".iOS-27-2"): continue
-    for d in devices:
-        kind = d.get("deviceTypeIdentifier", "")
-        if "SimDeviceType.iPhone-" in kind and d.get("isAvailable"):
-            choices.append((kind.endswith("-Pro") and "Max" not in kind, kind, runtime))
-if not choices: sys.exit("没有可用的 iPhone 模拟器运行时")
-_, kind, runtime = max(choices)
-print(kind, runtime)')
+for runtime in json.load(sys.stdin)["runtimes"]:
+    if runtime["identifier"].endswith(".iOS-27-2") and runtime["isAvailable"]:
+        phones = [d["identifier"] for d in runtime["supportedDeviceTypes"] if ".iPhone-" in d["identifier"]]
+        if phones:
+            preferred = "com.apple.CoreSimulator.SimDeviceType.iPhone-17"
+            print(preferred if preferred in phones else phones[0], runtime["identifier"])
+            break
+else:
+    sys.exit("请先安装支持 iPhone 的 iOS 27.2 模拟器运行时")')
 read -r kind runtime <<< "$match"
 phone=$(xcrun simctl create "PhotoCarry UI" "$kind" "$runtime")
 trap 'xcrun simctl shutdown "$phone" >/dev/null 2>&1 || true; xcrun simctl delete "$phone"' EXIT

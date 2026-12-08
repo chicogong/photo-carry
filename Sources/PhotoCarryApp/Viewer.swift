@@ -34,7 +34,12 @@ struct Viewer: View {
     @ViewState private var quickLook: URL?
     @ViewState private var attempt = 0
     @ViewState private var openedSize: Int64?
+    @GestureState private var pinching = false
+    #if os(iOS)
+    @ViewState private var edgePreview: (rank: Int, asset: Asset)?
+    #else
     @ViewState private var gestureItem: String?
+    #endif
     @ViewState private var zoom: CGFloat = 1
     @ViewState private var pinchStart: CGFloat = 1
     @ViewState private var pan = CGSize.zero
@@ -44,64 +49,23 @@ struct Viewer: View {
     @FocusState private var focused: Bool
     var body: some View {
         VStack(spacing: 0) {
-            Rectangle().fill(.black).overlay {
-                if renderedID == item.id, let problem {
-                    VStack(spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle").font(.title)
-                        Text(problem).multilineTextAlignment(.center)
-                        if catalog.source.isCloud { Button("重新读取") { attempt += 1 }.buttonStyle(.bordered) }
-                        if let source {
-                            HStack {
-                                Button("系统快速查看") { quickLook = source }
-                                #if os(macOS)
-                                Button("显示原件") { NSWorkspace.shared.activateFileViewerSelecting([source]) }
-                                #endif
-                            }.buttonStyle(.bordered)
-                        }
-                    }.padding(16).foregroundStyle(.white).environment(\.colorScheme, .dark)
-                } else if renderedID == item.id, let player = playback.player, let active = player.currentItem, item.isVideo {
-                    VideoPlayer(player: player).id(item.id)
-                        .onAppear { playback.displayed(player) }
-                        .onReceive(player.publisher(for: \.timeControlStatus).removeDuplicates()) { playStatus = $0 }
-                        .onReceive(active.publisher(for: \.status)) { status in
-                            if status == .readyToPlay { playback.startIfReady(player) }
-                            if status == .failed, model.viewed?.id == item.id {
-                                problem = "视频解码失败。" + (active.error?.localizedDescription ?? "可用其他播放器打开原件。")
-                                player.pause()
-                            }
-                        }
-                        .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.failedToPlayToEndTimeNotification, object: active)) { notice in
-                            if model.viewed?.id == item.id {
-                                problem = (notice.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription ?? "播放中断，请检查硬盘连接或使用其他播放器。"
-                            }
-                        }
-                } else if renderedID == item.id, let photo {
-                    Image(decorative: photo, scale: 1).resizable().scaledToFit().scaleEffect(zoom).offset(pan)
-                        .contentShape(Rectangle())
-                        .gesture(TapGesture(count: 2).onEnded { toggleZoom() }
-                            .exclusively(before: TapGesture().onEnded {
-                                if clickToMark && readyID == item.id && zoom == 1 && item.review != "pending" { mark(.pending) }
-                            }))
-                } else {
-                    VStack(spacing: 8) {
-                        ProgressView().tint(.white)
-                        if catalog.source.isCloud { Text("正在读取云端原件…").font(.caption).foregroundStyle(.white) }
-                    }
-                }
-            }
-            .clipped().contentShape(Rectangle())
-            .gesture(drag, including: item.isVideo ? .subviews : .all)
-            .simultaneousGesture(
-                MagnificationGesture().onChanged { v in if !item.isVideo { zoom = max(1, min(6, pinchStart * v)) } }
-                    .onEnded { _ in
-                        pinchStart = zoom
-                        if zoom == 1 {
-                            pan = .zero
-                            startPan = .zero
-                        }
-                    }
-            )
-            #if os(macOS)
+            #if os(iOS)
+            PhonePhotoSwipe(item: item, previous: neighbor(-1), next: neighbor(1),
+                canGoBack: canAdvance(-1), canGoForward: canAdvance(1), catalog: catalog, previewPixels: previewPixels,
+                canReview: model.reviewMode && canMark, zoom: zoom, pinching: pinching,
+                advance: { model.advance($0) }, mark: { action in
+                    guard canMark else { return }
+                    mark(action)
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                }, panBy: { delta in
+                    pan.width += delta.width
+                    pan.height += delta.height
+                }) { mediaContent }
+                .simultaneousGesture(magnify)
+            #else
+            mediaContent.clipped().contentShape(Rectangle())
+                .gesture(drag, including: item.isVideo ? .subviews : .all)
+                .simultaneousGesture(magnify)
             .background {
                 PreviewScroll(id: item.id, enabled: zoom == 1 && quickLook == nil, video: item.isVideo) { action in
                     guard model.viewed?.id == item.id else { return }
@@ -144,26 +108,37 @@ struct Viewer: View {
                     .accessibilityValue(playStatus == .playing ? "正在播放" : playStatus == .paused ? "已暂停" : "正在缓冲")
                     .accessibilityIdentifier("video-summary").padding(.top, 6)
             }
-            ViewThatFits(in: .horizontal) {
-                HStack {
-                    navigation
-                    Spacer()
-                    actions
-                    Spacer()
-                    undo
-                }
-                VStack(spacing: 8) {
+            #if os(iOS)
+            if model.reviewMode && model.canEdit {
+                VStack(spacing: 2) {
+                    Text(model.reviewReceipt ?? (item.review == "pending" ? "上滑恢复 · 下滑保留" : "上滑待删除 · 下滑保留"))
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        .accessibilityIdentifier("review-feedback")
+                    HStack(spacing: 12) {
+                        pendingButton.buttonStyle(.bordered).tint(item.review == "pending" ? .accentColor : .orange)
+                        keepButton.buttonStyle(.bordered).tint(.green)
+                    }.labelStyle(.titleAndIcon).disabled(!canMark)
                     HStack {
                         navigation
                         Spacer()
+                        favoriteButton.disabled(!canMark)
                         undo
-                    }
-                    actions
-                }
-            }.labelStyle(.iconOnly).padding(.horizontal, GalleryLayout.inset).padding(.vertical, 6)
+                    }.labelStyle(.iconOnly)
+                }.padding(.horizontal, GalleryLayout.inset).padding(.vertical, 4)
+            } else { compactControls }
+            #else
+            compactControls
+            #endif
         }
         .background(.bar).foregroundStyle(.primary).quickLookPreview($quickLook)
         #if os(iOS)
+        .task(id: edgeRank) {
+            edgePreview = nil
+            guard let rank = edgeRank else { return }
+            let scope = model.selection
+            let page = try? await offMain { try catalog.page(scope, offset: rank, limit: 1) }
+            if !Task.isCancelled, let asset = page?.first { edgePreview = (rank, asset) }
+        }
         .navigationTitle(item.name)
         .navigationSubtitle(item.folder.isEmpty ? catalog.info.libraryName : item.folder)
         .navigationBarTitleDisplayMode(.inline)
@@ -175,7 +150,7 @@ struct Viewer: View {
             ToolbarItemGroup(placement: .primaryAction) {
                 #if os(iOS)
                 Toggle(isOn: $model.reviewMode) { Label("整理", systemImage: "checklist") }
-                    .toggleStyle(.button).disabled(!model.canEdit)
+                    .toggleStyle(.button).disabled(!model.canEdit).accessibilityIdentifier("review-mode")
                 #else
                 viewerButton("在 Finder 中显示原件", "folder") {
                     if let source { NSWorkspace.shared.activateFileViewerSelecting([source]) }
@@ -198,7 +173,7 @@ struct Viewer: View {
         .task(id: "\(item.id)-\(attempt)") {
             playback.close()
             readyID = nil
-            photo = Thumbnails.shared.cached(item, in: catalog)
+            photo = Thumbnails.shared.cached(item, in: catalog, pixels: previewPixels) ?? Thumbnails.shared.cached(item, in: catalog)
             openedSize = nil
             source = nil
             prefetch?.cancel()
@@ -213,8 +188,16 @@ struct Viewer: View {
             videoDetails = []
             let id = item.id
             do {
-                let url = try await catalog.preparePreview(item.relativePath)
+                guard !item.missing else { throw CarryError("原件已移走。请接回原件并刷新索引。") }
+                let url = try await catalog.preparePreview(item.relativePath, assetID: id)
                 guard !Task.isCancelled, model.viewed?.id == id else { return }
+                if catalog.source.isCloud, var updated = try await offMain({ try catalog.asset(id: id) }) {
+                    guard !Task.isCancelled, let active = model.viewed, active.id == id else { return }
+                    updated.favorite = active.favorite
+                    updated.review = active.review
+                    if active != updated { model.viewed = updated }
+                }
+                let openedItem = model.viewed ?? item
                 source = url
                 if item.size < 0 {
                     openedSize = try? await offMain { (try url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) }
@@ -229,35 +212,38 @@ struct Viewer: View {
                     }
                     guard !Task.isCancelled, model.viewed?.id == id else { return }
                     readyID = id
-                    await playback.open(movie, item: item, library: catalog.info.libraryId,
+                    await playback.open(movie, item: openedItem, library: catalog.info.libraryId,
                         autoplay: autoplay && scenePhase != .background, remember: rememberVideo)
                     guard !Task.isCancelled, model.viewed?.id == id else { return }
                     let details = await Self.summary(for: movie, track: track)
                     guard !Task.isCancelled, model.viewed?.id == id else { return }
                     videoDetails = details
                 } else {
-                    let image = await Thumbnails.shared.image(item, in: catalog, pixels: previewPixels, openedByUser: true)
+                    let image = await Thumbnails.shared.image(openedItem, in: catalog, pixels: previewPixels, openedByUser: true)
                     guard !Task.isCancelled, model.viewed?.id == id else { return }
                     guard let image else { throw CarryError("系统无法解码此图像。文件内容可能损坏，或编码不受支持。") }
                     photo = image
                     readyID = id
                 }
-                if catalog.source.isCloud { _ = await Thumbnails.shared.image(item, in: catalog, openedByUser: true) }
+                if catalog.source.isCloud { _ = await Thumbnails.shared.image(openedItem, in: catalog, openedByUser: true) }
             } catch {
                 guard !Task.isCancelled, model.viewed?.id == id else { return }
                 problem = error.localizedDescription
-                if !catalog.source.isCloud, source == nil {
+                if !item.missing, !catalog.source.isCloud, source == nil {
                     let original = try? await offMain { try catalog.sourceURL(item.relativePath) }
                     if !Task.isCancelled, model.viewed?.id == id { source = original }
                 }
             }
-            if !catalog.source.isCloud, !item.isVideo, let idx = model.media.firstIndex(where: { $0.id == id }), model.media.indices.contains(idx + 1) {
-                let next = model.media[idx + 1]
-                if !next.isVideo {
-                    prefetch = Task {
-                        try? await Task.sleep(nanoseconds: 250_000_000)
+            if !catalog.source.isCloud, let index = model.media.firstIndex(where: { $0.id == id }) {
+                let neighbors = [index + 1, index - 1].compactMap { position -> Asset? in
+                    guard model.media.indices.contains(position) else { return nil }
+                    let asset = model.media[position]
+                    return asset.isVideo || asset.missing ? nil : asset
+                }
+                prefetch = Task(priority: .utility) {
+                    for neighbor in neighbors {
                         guard !Task.isCancelled else { return }
-                        _ = await Thumbnails.shared.image(next, in: catalog, pixels: previewPixels)
+                        _ = await Thumbnails.shared.image(neighbor, in: catalog, pixels: previewPixels)
                     }
                 }
             }
@@ -299,8 +285,115 @@ struct Viewer: View {
             return .handled
         }
     }
+    private var compactControls: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack {
+                navigation
+                Spacer()
+                actions
+                Spacer()
+                undo
+            }
+            VStack(spacing: 8) {
+                HStack {
+                    navigation
+                    Spacer()
+                    undo
+                }
+                actions
+            }
+        }.labelStyle(.iconOnly).padding(.horizontal, GalleryLayout.inset).padding(.vertical, 6)
+    }
+
+    private var mediaContent: some View {
+        Rectangle().fill(.black).overlay {
+            if renderedID == item.id, let problem {
+                VStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle").font(.title)
+                    Text(problem).multilineTextAlignment(.center)
+                    if catalog.source.isCloud { Button("重新读取") { attempt += 1 }.buttonStyle(.bordered) }
+                    if let source {
+                        HStack {
+                            Button("系统快速查看") { quickLook = source }
+                            #if os(macOS)
+                            Button("显示原件") { NSWorkspace.shared.activateFileViewerSelecting([source]) }
+                            #endif
+                        }.buttonStyle(.bordered)
+                    }
+                }.padding(16).foregroundStyle(.white).environment(\.colorScheme, .dark)
+            } else if renderedID == item.id, let player = playback.player, let active = player.currentItem, item.isVideo {
+                VideoPlayer(player: player).id(item.id)
+                    .onAppear { playback.displayed(player) }
+                    .onReceive(player.publisher(for: \.timeControlStatus).removeDuplicates()) { playStatus = $0 }
+                    .onReceive(active.publisher(for: \.status)) { status in
+                        if status == .readyToPlay { playback.startIfReady(player) }
+                        if status == .failed, model.viewed?.id == item.id {
+                            problem = "视频解码失败。" + (active.error?.localizedDescription ?? "可用其他播放器打开原件。")
+                            player.pause()
+                        }
+                    }
+                    .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.failedToPlayToEndTimeNotification, object: active)) { notice in
+                        if model.viewed?.id == item.id {
+                            problem = (notice.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription ?? "播放中断，请检查硬盘连接或使用其他播放器。"
+                        }
+                    }
+            } else if !item.isVideo, let photo = visiblePhoto {
+                Image(decorative: photo, scale: 1).resizable().scaledToFit().scaleEffect(zoom).offset(pan)
+                    .contentShape(Rectangle())
+                    .gesture(TapGesture(count: 2).onEnded { toggleZoom() }
+                        .exclusively(before: TapGesture().onEnded {
+                            if clickToMark && readyID == item.id && zoom == 1 && item.review != "pending" { mark(.pending) }
+                        }))
+            } else {
+                VStack(spacing: 8) {
+                    ProgressView().tint(.white)
+                    if catalog.source.isCloud { Text("正在读取云端原件…").font(.caption).foregroundStyle(.white) }
+                }
+            }
+        }
+    }
+
+    private var visiblePhoto: CGImage? {
+        if renderedID == item.id, let photo { return photo }
+        return Thumbnails.shared.cached(item, in: catalog, pixels: previewPixels) ?? Thumbnails.shared.cached(item, in: catalog)
+    }
+
+    private var magnify: some Gesture {
+        MagnificationGesture().updating($pinching) { _, active, _ in active = true }
+            .onChanged { value in
+                if !item.isVideo { zoom = max(1, min(6, pinchStart * value)) }
+            }
+            .onEnded { _ in
+                pinchStart = zoom
+                if zoom == 1 { pan = .zero; startPan = .zero }
+            }
+    }
+
+    private var canMark: Bool {
+        model.canEdit && model.advancingFrom == nil && renderedID == item.id && model.viewed?.id == item.id
+            && !item.missing && (readyID == item.id || problem != nil)
+    }
+    #if os(iOS)
+    private func canAdvance(_ step: Int) -> Bool {
+        guard model.advancingFrom == nil, let index = model.media.firstIndex(where: { $0.id == item.id }) else { return false }
+        let target = model.offset + index + step
+        return target >= 0 && (target < model.total || model.media.indices.contains(index + step))
+    }
+    private func neighbor(_ step: Int) -> Asset? {
+        guard let index = model.media.firstIndex(where: { $0.id == item.id }) else { return nil }
+        if model.media.indices.contains(index + step) { return model.media[index + step] }
+        return edgePreview?.rank == model.offset + index + step ? edgePreview?.asset : nil
+    }
+    private var edgeRank: Int? {
+        guard let index = model.media.firstIndex(where: { $0.id == item.id }) else { return nil }
+        if index == 0 && model.offset > 0 { return model.offset - 1 }
+        let next = model.offset + index + 1
+        return index + 1 == model.media.count && next < model.total ? next : nil
+    }
+    #endif
+
     private func mark(_ action: ReviewAction) {
-        guard renderedID == item.id, model.viewed?.id == item.id, !item.missing, readyID == item.id || problem != nil else { return }
+        guard canMark else { return }
         model.mark(action)
     }
     private func toggleZoom() {
@@ -342,7 +435,8 @@ struct Viewer: View {
         Button(title, systemImage: symbol, action: action).help(title)
     }
 
-    var drag: some Gesture {
+    #if os(macOS)
+    private var drag: some Gesture {
         DragGesture(minimumDistance: 18).onChanged { v in
             if gestureItem == nil { gestureItem = item.id }
             if zoom > 1 {
@@ -361,13 +455,11 @@ struct Viewer: View {
             if abs(x) > abs(y), abs(x) > 46 {
                 model.advance(x < 0 ? 1 : -1)
             } else if model.reviewMode && abs(y) > abs(x) * 1.2 && abs(y) > 68 {
-                #if os(iOS)
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                #endif
                 mark(y < 0 ? .pending : .keep)
             }
         }
     }
+    #endif
     var navigation: some View {
         HStack(spacing: 13) {
             Button {
@@ -385,32 +477,23 @@ struct Viewer: View {
             }.accessibilityLabel("下一项").help("下一项（→）")
         }
     }
-    var actions: some View {
-        HStack(spacing: 8) {
-            Button {
-                mark(.favorite)
-            } label: {
-                Label("收藏", systemImage: item.favorite ? "heart.fill" : "heart").phoneTapTarget()
-            }.help("切换收藏（F）").foregroundStyle(item.favorite ? Color.accentColor : Color.primary)
-            Button {
-                mark(.keep)
-            } label: {
-                Label("保留", systemImage: item.review == "keep" ? "checkmark.circle.fill" : "checkmark.circle").phoneTapTarget()
-            }.help("标为保留并看下一项（K）").foregroundStyle(item.review == "keep" ? Color.accentColor : Color.primary)
-            if item.review == "pending" {
-                Button {
-                    mark(.restore)
-                } label: {
-                    Label("恢复标记", systemImage: "arrow.uturn.backward.circle").phoneTapTarget()
-                }.help("移出待删除清单")
-            } else {
-                Button {
-                    mark(.pending)
-                } label: {
-                    Label("待删除", systemImage: "tray").phoneTapTarget()
-                }.help("标为待删除并看下一项（D 或 Delete）")
-            }
-        }.disabled(!model.canEdit || item.missing || (readyID != item.id && problem == nil))
+    private var actions: some View {
+        HStack(spacing: 8) { favoriteButton; keepButton; pendingButton }.disabled(!canMark)
+    }
+    private var favoriteButton: some View {
+        Button { mark(.favorite) } label: {
+            Label("收藏", systemImage: item.favorite ? "heart.fill" : "heart").phoneTapTarget()
+        }.help("切换收藏（F）").foregroundStyle(item.favorite ? Color.accentColor : Color.primary)
+    }
+    private var keepButton: some View {
+        Button { mark(.keep) } label: {
+            Label("保留", systemImage: item.review == "keep" ? "checkmark.circle.fill" : "checkmark.circle").phoneTapTarget()
+        }.help("标为保留并看下一项（K）")
+    }
+    private var pendingButton: some View {
+        Button { mark(item.review == "pending" ? .restore : .pending) } label: {
+            Label(item.review == "pending" ? "恢复标记" : "待删除", systemImage: item.review == "pending" ? "arrow.uturn.backward.circle" : "tray").phoneTapTarget()
+        }.help(item.review == "pending" ? "移出待删除清单" : "标为待删除并看下一项（D 或 Delete）")
     }
     var undo: some View {
         Button {

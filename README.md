@@ -4,7 +4,7 @@
 
 把硬盘插到 Mac 或 iPhone，直接浏览文件夹里的照片和视频。收藏、整理和上次浏览的位置可以随硬盘携带。iPhone 也能从 iCloud 云盘打开图库。
 
-[下载最新版](https://github.com/chicogong/photo-carry/releases/latest) · [iPhone 安装](#在-iphone-上安装) · [性能与实测](Docs/验证.md)
+[下载已发布版本](https://github.com/chicogong/photo-carry/releases/latest) · [iPhone 安装](#在-iphone-上安装) · [开发与测试](#工程与验证) · [性能实测](Docs/验证.md) · [许可证](#许可证)
 
 ![Mac 上的 PhotoCarry 示例图库](Docs/图库预览.jpg)
 
@@ -24,7 +24,7 @@
 
 ## 在 iPhone 上安装
 
-1. 在另一台 Mac 上下载本次 Release 的源码并解压。查看或下载源码只需要浏览器。
+1. 在 Mac 上检出本仓库，或从 Releases 下载并解压源码。
 2. 用 **Xcode 27.2 或更新版本**打开 `PhotoCarry.xcodeproj`，选择 **PhotoCarry** 方案，在 **Signing & Capabilities** 选择自己的 Team。如果标识已被占用，改为自己的 Bundle Identifier。
 3. 选择已信任并配对的 iPhone 作为运行目标，按 **⌘R**。首次配对按系统提示开启开发者模式。已配对后可通过同一 Wi-Fi 安装。Release 附带的 `iPhone-unsigned.ipa` 供自行签名。
 
@@ -39,10 +39,12 @@ Mac 包使用本地临时签名。另一台 Mac 可能要求确认开发者和�
 | 打开单项 | 点击缩略图，或方向键选中后按 Return | 点按缩略图 |
 | 上一项、下一项 | 方向键，或在预览区用双指左右滑动 | 左右滑动 |
 | 返回缩略图 | 双指向下滑动后松手，或按 Esc | 点返回按钮 |
-| 加入待删除、保留 | D 或 Delete 标记待删除，K 标记保留，随后前进 | 在单项浏览中开启“整理”，上滑待删除、下滑保留 |
+| 加入待删除、保留 | D 或 Delete 标记待删除，K 标记保留，随后前进 | 在单项浏览中开启「整理」，上滑加入待删除，下滑保留。看到松手提示后松开即确认 |
 | 收藏、撤销 | F、⌘Z | 爱心、撤销按钮 |
 | 查看原件信息 | I，在信息面板中定位 Finder 原件 | 信息面板显示路径，可打开系统共享面板 |
 | 视频播放与暂停 | 空格或系统播放器 | 系统播放器控件 |
+
+iPhone 上，缓慢短拖后松手会回到原位，放大后可拖动查看细节。整理后屏幕会显示刚处理的文件名，点「撤销」可回到那一张。要移出待删除清单，打开「整理 → 待删除」，上滑或点「恢复标记」。处理完最后一张后，图库底部也能撤销。
 
 在 Mac 的「收藏」或「待删除」页点击「打开快捷方式文件夹」，会在可写图库根目录生成 `PhotoCarry 整理/收藏/` 和 `PhotoCarry 整理/待删除/`。里面是可双击的相对链接，原件留在拍摄目录。已有标记会一起出现，此后标记、取消、撤销和批量恢复都会更新链接。如果同名目录已被使用，PhotoCarry 会另起目录，按钮直接打开实际位置。
 
@@ -80,6 +82,8 @@ Mac 按 **⌘,** 打开设置。iPhone 在「整理 → 设置」打开。可开
 
 “刷新索引”复查文件变化。“重新读取全部媒体元数据”会重新读取元数据，同时保留收藏、整理记录及迁移映射。外部移走的文件会显示为“原件缺失”。已有索引的只读盘可以直接浏览，新建只读目录使用临时内存索引。
 
+从 0.6.1 起，同名新文件会单独收录，旧原件和标记保留在「原件缺失」。首次需要同时保存这两条记录时，索引会升级到格式 2。Mac 和 iPhone 共用这块硬盘时，请先在两端更新 PhotoCarry。打开云盘照片后会按原件的拍摄时间更新月份。
+
 需要恢复损坏的索引时，先关闭所有打开该图库的 PhotoCarry 实例，将现有 `.photocarry` 完整复制到别处保留，再用**同一图库**的备份恢复 `catalog.sqlite`。保留对应的 `library.json`。随后重新打开图库、刷新，并用 CLI 的 `check` 核对。备份保存索引和整理记录，源照片的备份由使用者管理。
 
 ## macOS CLI
@@ -101,12 +105,21 @@ tool="/Applications/PhotoCarry.app/Contents/Helpers/photocarry"
 
 Mac 与 iPhone 共用 PhotoCore 的 SQLite 索引、增量扫描、资源配对、缩略图、整理和迁移逻辑。Mac 使用 AppKit 目录树和复用网格。两端共用 SwiftUI 缩略图、原生工具栏和 AVKit 播放器。
 
+在装有完整 Xcode 27.2 或更新版本的 Apple 芯片 Mac 上，从仓库根目录执行下列命令。Mac 应用输出到 `dist/PhotoCarry.app`。iPhone 模拟器验证需要已安装的 iOS 27.2 运行时。个人开发签名只在本机配置。
+
 | 任务 | 命令 |
 | --- | --- |
 | 构建 Mac 应用 | `Scripts/build-mac.sh` |
 | 在 Mac 上回归核心逻辑 | `Scripts/test-mac.sh` |
 | 验证 Mac 原生点击、预览、扫描与撤销 | `Scripts/check-ui.sh` |
 | 百万条索引基准 | `PHOTOCARRY_BENCHMARK=1 Scripts/test-mac.sh -c release --filter catalogScale` |
+| 在同一份百万项索引上对比两个代码版本 | `Scripts/benchmark-browsing.sh v0.6.0` |
 | 构建 iPhone 设备包、运行模拟器用例 | `Scripts/build-iphone.sh`、`Scripts/test-iphone.sh` |
 
-[版本与安装包](https://github.com/chicogong/photo-carry/releases) · [iPhone 自动测试](https://github.com/chicogong/photo-carry/actions/workflows/iphone.yml) · [图标与示例素材](Docs/视觉素材.md)
+提交问题时，请附系统版本、PhotoCarry 构建号、图库来源和可复现步骤。可用内置示例或临时目录重现。涉及原件读写的代码改动须核对操作前后的原件路径和文件哈希。[贡献与发布检查](CONTRIBUTING.md)
+
+## 许可证
+
+源代码、脚本、测试和构建配置采用 Mozilla Public License 2.0。分发修改过的受许可文件时，应按该许可证提供对应源码。示例素材和文档采用 CC BY 4.0。PhotoCarry 名称及图标保留品牌权利，原样随项目分发的条件见素材说明。[源码许可证](LICENSE) · [素材授权与署名](Docs/视觉素材.md)
+
+[版本与安装包](https://github.com/chicogong/photo-carry/releases) · [Mac 与 iPhone 自动测试](https://github.com/chicogong/photo-carry/actions/workflows/iphone.yml)

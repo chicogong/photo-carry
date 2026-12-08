@@ -55,29 +55,50 @@ extension Catalog {
         guard !source.isCloud else { throw CarryError("请选择可写的本机或硬盘图库作为迁移目录。") }
         try requireWrite()
         let keys: [SQL] = [.text(device), .text(local), .text(resource)]
-        let record = try db.run("SELECT path,hash FROM export_jobs WHERE device=? AND local=? AND resource=?", keys)
-            .first
-        let relative: String
-        if let record {
-            relative = record[0].string
-        } else {
-            let dir = try Disk.child(root, folder, createDirs: true)
+        let (relative, expectedHash) = try db.transaction {
+            let record = try db.run("SELECT path,hash FROM export_jobs WHERE device=? AND local=? AND resource=?", keys).first
+            var destinationFolder = folder
+            if let record {
+                let path = record[0].string, hash = record[1].string
+                let url = try sourceURL(path)
+                let exists = try Disk.node(url) != nil
+                let others = try db.run("""
+                    SELECT hash FROM export_jobs WHERE path=? COLLATE NOCASE AND NOT (device=? AND local=? AND resource=?)
+                    """, [.text(path)] + keys)
+                if !hash.isEmpty {
+                    if others.isEmpty || !exists { return (path, hash) }
+                    let actual = try digest(url)
+                    if actual == hash { return (path, hash) }
+                    guard others.contains(where: { $0[0].string == actual }) else {
+                        throw CarryError("目标文件已变化，已跳过：\(path)")
+                    }
+                } else if !exists && others.isEmpty {
+                    return (path, hash)
+                }
+                // A failed legacy job can share a reservation with a different, completed export.
+                destinationFolder = (path as NSString).deletingLastPathComponent
+            }
+            let dir = try Disk.child(root, destinationFolder, createDirs: true)
             var name = diskFilename(filename)
             let stem = (name as NSString).deletingPathExtension
             let ext = (name as NSString).pathExtension
             var i = 1
-            while try Disk.node(dir.appendingPathComponent(name)) != nil {
+            var path = destinationFolder + "/" + name
+            while try Disk.node(dir.appendingPathComponent(name)) != nil ||
+                !db.run("SELECT 1 FROM export_jobs WHERE path=? COLLATE NOCASE LIMIT 1", [.text(path)]).isEmpty {
                 i += 1
                 name = stem + " (\(i))" + (ext.isEmpty ? "" : "." + ext)
+                path = destinationFolder + "/" + name
             }
-            relative = folder + "/" + name
-            try db.run(
-                "INSERT INTO export_jobs(device,local,resource,path,originalName) VALUES(?,?,?,?,?)",
-                keys + [.text(relative), .text(filename)])
+            try db.run("""
+                INSERT INTO export_jobs(device,local,resource,path,originalName) VALUES(?,?,?,?,?)
+                ON CONFLICT(device,local,resource) DO UPDATE SET path=excluded.path,hash=''
+                """, keys + [.text(path), .text(filename)])
+            return (path, "")
         }
         let output = try sourceURL(relative)
         if try Disk.node(output) != nil {
-            guard let expected = record?[1].string, !expected.isEmpty, try digest(output) == expected else {
+            guard !expectedHash.isEmpty, try digest(output) == expectedHash else {
                 throw CarryError("目标文件已变化，已跳过：\(relative)")
             }
             return relative
@@ -521,7 +542,8 @@ public enum PhotoTransfer {
         try cat.db.transaction {
             for (r, path) in files {
                 let url = try cat.sourceURL(path)
-                guard let st = try Disk.node(url), let f = FileStamp(url: url, folder: folder, stat: st) else {
+                let publishedFolder = (path as NSString).deletingLastPathComponent
+                guard let st = try Disk.node(url), let f = FileStamp(url: url, folder: publishedFolder, stat: st) else {
                     if r === primary { throw CarryError("原件格式尚不能索引：\(path)") }
                     continue
                 }
@@ -531,9 +553,7 @@ public enum PhotoTransfer {
                     metadata.latitude = .real(loc.coordinate.latitude)
                     metadata.longitude = .real(loc.coordinate.longitude)
                 }
-                try cat.upsert(f, metadata: metadata, run: "export")
-                guard let id = try cat.db.run("SELECT id FROM assets WHERE path=?", [.text(path)]).first?[0].string
-                else { continue }
+                let id = try cat.upsert(f, metadata: metadata, run: "export")
                 if r === primary { primaryID = id } else { otherIDs.append(id) }
             }
             guard let id = primaryID else { throw CarryError("无法记录导出映射。") }

@@ -147,17 +147,19 @@ extension Catalog {
         }
         try write("],\"assets\":[")
         last = ""
+        var lastID = ""
         first = true
         while true {
             let filter = pendingOnly ? " AND f.review='pending'" : ""
             let rows = try reader.run(
                 """
                 SELECT a.id,a.path,a.folder,a.name,a.kind,a.size,a.mtime,a.taken,a.lat,a.lon,coalesce(f.favorite,0),coalesce(f.review,''),a.missing
-                FROM assets a LEFT JOIN flags f ON a.id=f.id WHERE a.owner IS NULL AND a.kind!='sidecar' AND a.path>?
-                """ + filter + " ORDER BY a.path LIMIT 256", [.text(last)])
+                FROM assets a LEFT JOIN flags f ON a.id=f.id WHERE a.owner IS NULL AND a.kind!='sidecar' AND (a.path,a.id)>(?,?)
+                """ + filter + " ORDER BY a.path,a.id LIMIT 256", [.text(last), .text(lastID)])
             for r in rows {
                 let a = Asset(r)
                 last = a.relativePath
+                lastID = a.id
                 let parts = try reader.run(
                     "SELECT path,kind,size,mtime,id,(SELECT originalName FROM export_jobs e WHERE e.path=assets.path LIMIT 1) FROM assets WHERE id=? OR owner=? ORDER BY path",
                     [.text(a.id), .text(a.id)]

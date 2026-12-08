@@ -19,6 +19,14 @@ public final class Thumbnails: @unchecked Sendable {
         q.qualityOfService = .userInitiated
         return q
     }()
+    // A speculative decode of a large original must not queue ahead of a photo the user opens.
+    private let prefetchQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "PhotoCarry neighboring previews"
+        queue.maxConcurrentOperationCount = 1
+        queue.qualityOfService = .utility
+        return queue
+    }()
     private let memory = NSCache<NSString, CGImage>()
     private init() {
         #if os(iOS)
@@ -108,7 +116,8 @@ public final class Thumbnails: @unchecked Sendable {
                         gate.finish(img)
                     }
                     gate.install(operation, continuation)
-                    (pixels > 512 ? self.previewQueue : self.queue).addOperation(operation)
+                    let target = pixels <= 512 ? self.queue : (openedByUser ? self.previewQueue : self.prefetchQueue)
+                    target.addOperation(operation)
                 }
             }, onCancel: { gate.cancel() })
     }
@@ -185,11 +194,13 @@ extension Catalog {
     }
 
     /// Only the current viewer calls this. Cancellation releases a coordinated read waiting on the provider.
-    public func preparePreview(_ path: String) async throws -> URL {
+    public func preparePreview(_ path: String, assetID: String? = nil) async throws -> URL {
         let coordinator = NSFileCoordinator()
         let worker = Task.detached(priority: .userInitiated) {
             try Task.checkCancellation()
             let url = try self.sourceURL(path)
+            let row = try self.reader.run("SELECT id,size,mtime,folder FROM assets WHERE path=? AND missing=0", [.text(path)]).first
+            if let assetID, row?.first?.string != assetID { throw CarryError("原件已变化，请刷新图库。") }
             if self.source.isCloud {
                 let values = try? url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey])
                 let placeholder = url.deletingLastPathComponent().appendingPathComponent("." + url.lastPathComponent + ".icloud")
@@ -208,6 +219,22 @@ extension Catalog {
                         let file = try FileHandle(forReadingFrom: available)
                         defer { try? file.close() }
                         guard try file.read(upToCount: 1)?.isEmpty == false else { throw CarryError("原件尚未下载完成。") }
+                        if !self.readOnly, let row, let stat = try Disk.node(available),
+                            let stamp = FileStamp(url: url, folder: row[3].string, stat: stat) {
+                            let metadata = Metadata(stamp, reading: available)
+                            try Task.checkCancellation()
+                            try self.db.transaction {
+                                try self.db.run("""
+                                    UPDATE assets SET size=?,mtime=?,inode=?,taken=?,lat=?,lon=?,live=?
+                                    WHERE id=? AND path=? AND missing=0 AND size=? AND mtime=?
+                                    """, [.int(stamp.size), .real(stamp.mtime), .text(stamp.inode), .real(metadata.date),
+                                          metadata.latitude, metadata.longitude, .text(metadata.live),
+                                          row[0], .text(path), row[1], row[2]])
+                                if try self.db.run("SELECT changes()")[0][0].integer != 0 {
+                                    try self.pairLivePhoto(metadata.live, in: stamp.folder)
+                                }
+                            }
+                        }
                         return available
                     }
                 }

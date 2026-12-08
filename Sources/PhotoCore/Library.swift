@@ -116,6 +116,7 @@ public final class Catalog: @unchecked Sendable {
     let statistics: Database
     let linkDB: Database
     let reader: Database
+    let hasMediaTotals: Bool
     let management: URL
     private let scopedURL: URL
     private let scoped: Bool
@@ -161,13 +162,17 @@ public final class Catalog: @unchecked Sendable {
                 readOnly = true
             }
             let markerID = try db.run("SELECT value FROM settings WHERE key='libraryId'").first?.first?.string
-            guard markerID == found.libraryId.uuidString, try db.run("PRAGMA user_version").first?.first?.integer == 1
+            let version = try db.run("PRAGMA user_version")[0][0].integer
+            guard markerID == found.libraryId.uuidString, (1...2).contains(version)
             else { throw CarryError("索引与图库标识或版本不符。") }
         } else {
-            guard access == .openOrCreate else { throw CarryError("此目录尚未建立 PhotoCarry 索引。") }
-            info = LibraryInfo(schemaVersion: 1, libraryId: UUID(), libraryName: root.lastPathComponent)
             readOnly = !fm.isWritableFile(atPath: indexRoot.path)
             transient = readOnly
+            guard access == .openOrCreate || (access == .existing && transient && !source.isCloud) else {
+                throw CarryError("此目录尚未建立 PhotoCarry 索引。")
+            }
+            let id = transient ? try Self.folderIdentity(root) : UUID()
+            info = LibraryInfo(schemaVersion: 1, libraryId: id, libraryName: root.lastPathComponent)
             if transient {
                 db = try Database(":memory:")
             } else {
@@ -181,6 +186,7 @@ public final class Catalog: @unchecked Sendable {
         }
         if !readOnly || transient { try db.script("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;") }
         if !readOnly || transient {
+            try db.script("CREATE INDEX IF NOT EXISTS export_reserved_path ON export_jobs(path COLLATE NOCASE)")
             let tables = try db.run(
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('file_probe','folder_stamp','scan_cursor')"
             )[0][0].integer
@@ -196,6 +202,7 @@ public final class Catalog: @unchecked Sendable {
                 }
             }
         }
+        hasMediaTotals = try Self.prepareMediaTotals(db, writable: !readOnly || transient)
         reader = (readOnly || transient) ? db : try Database(dbURL.path)
         statistics = transient ? db : try Database(dbURL.path, readOnly: readOnly)
         if !transient {
@@ -244,7 +251,10 @@ public final class Catalog: @unchecked Sendable {
     }
     public func checkConnection() throws {
         try Disk.directory(root)
-        if transient { return }
+        if transient {
+            guard try Self.folderIdentity(root) == info.libraryId else { throw CarryError("只读图库已断开或硬盘已更换。") }
+            return
+        }
         guard (try? Self.libraryInfo(at: management.deletingLastPathComponent()))?.libraryId == info.libraryId else {
             throw CarryError("图库已断开或硬盘已更换。请重新连接并打开图库。")
         }
@@ -268,8 +278,29 @@ public final class Catalog: @unchecked Sendable {
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         try Disk.directory(url.resolvingSymlinksInPath())
         let indexRoot = try source.indexRoot(for: url.resolvingSymlinksInPath(), cacheDirectory: nil, create: false)
-        guard (try? libraryInfo(at: indexRoot))?.libraryId == id
-        else { throw CarryError("找不到这份图库。请接入原硬盘，或从“打开图库”重新选择原目录。") }
+        if try Disk.node(indexRoot.appendingPathComponent(".photocarry")) != nil {
+            if try libraryInfo(at: indexRoot).libraryId == id { return }
+        } else if source == .portable, try unindexedReadOnlyID(at: url) == id { return }
+        throw CarryError("找不到这份图库。请接入原硬盘，或从“打开图库”重新选择原目录。")
+    }
+    public static func unindexedReadOnlyID(at url: URL) throws -> UUID? {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let root = url.resolvingSymlinksInPath()
+        try Disk.directory(root)
+        guard !Disk.fm.isWritableFile(atPath: root.path),
+            try Disk.node(root.appendingPathComponent(".photocarry")) == nil else { return nil }
+        return try folderIdentity(root)
+    }
+    private static func folderIdentity(_ root: URL) throws -> UUID {
+        guard let stat = try Disk.node(root) else { throw CarryError("找不到只读图库。") }
+        let values = try? root.resourceValues(forKeys: [.volumeUUIDStringKey, .fileIdentifierKey])
+        let volume = values?.volumeUUIDString ?? "\(stat.st_dev)/\(stat.st_birthtimespec.tv_sec)/\(stat.st_birthtimespec.tv_nsec)"
+        let file = values?.fileIdentifier ?? UInt64(stat.st_ino)
+        var bytes = Array(SHA256.hash(data: Data("PhotoCarry/read-only/\(volume)/\(file)".utf8)).prefix(16))
+        bytes[6] = (bytes[6] & 0x0f) | 0x80
+        bytes[8] = (bytes[8] & 0x3f) | 0x80
+        return NSUUID(uuidBytes: bytes) as UUID
     }
     public func checkPreviewSource(_ url: URL) throws {
         guard let st = try Disk.node(url) else { throw CarryError("原件已移走或硬盘未连接。") }

@@ -254,6 +254,9 @@ private final class TestScrollEvent: NSEvent {
         let items = try cat.page(model.selection, limit: 123)
         model.view(items[119])
         model.mark(.restore)
+        guard model.viewed?.id == items[119].id else { throw CarryError("Cross-page review dismissed the viewer") }
+        model.mark(.keep)
+        model.reload()
         try await wait("a removed item does not skip the first item beyond the old page") {
             model.viewed?.id == items[120].id && model.total == 122 && model.bookmark?.index == 119
         }
@@ -265,8 +268,55 @@ private final class TestScrollEvent: NSEvent {
         try await wait("resume exact boundary item") { model.viewed?.id == items[120].id }
         model.undo()
         try await wait("undo after restart restores removed item and focus") { model.viewed?.id == items[119].id }
+        model.change(.all)
+        try await wait("normal page loaded") { model.countReady && model.media.count == 120 }
+        model.view(items[119])
+        model.advance(1)
+        try await wait("next page opens at the next photo") { model.viewed?.id == items[120].id && model.offset == 120 }
+        model.advance(-1)
+        try await wait("previous page opens at its last photo") { model.viewed?.id == items[119].id && model.offset == 0 }
+        model.mark(.keep)
+        model.returnToGrid()
+        try await wait("the final mark finished after leaving") {
+            (try? cat.asset(id: items[119].id)?.review) == "keep" && !model.loadingPage
+        }
+        guard model.viewed == nil else { throw CarryError("An outstanding mark reopened the viewer after leaving") }
         model.close()
         print("REVIEW_PAGE_BOUNDARY_AND_REOPEN PASS")
+    }
+
+    @MainActor static func readOnlyRecent(_ sample: URL, beside root: URL) async throws {
+        let fm = FileManager.default
+        let folder = root.deletingLastPathComponent().appendingPathComponent("只读近期图库", isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        try fm.copyItem(at: sample, to: folder.appendingPathComponent("sample.jpg"))
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+        let model = LibraryModel()
+        model.open(folder)
+        try await wait("unindexed read-only library and its bookmark") {
+            model.catalog?.transient == true && model.total == 1 && model.recents.first?.id == model.catalog?.info.libraryId
+                && model.recents.first?.bookmark.isEmpty == false
+        }
+        let recent = model.recents[0]
+        model.close()
+        model.reopen(recent)
+        try await wait("reopen unindexed read-only library") { model.catalog?.info.libraryId == recent.id && model.total == 1 }
+        model.close()
+        var legacy = RecentLibrary(id: UUID(), name: recent.name, bookmark: recent.bookmark, path: recent.path, source: .portable)
+        model.recents = [legacy]
+        model.reopen(legacy)
+        try await wait("upgrade legacy transient bookmark") {
+            model.catalog?.info.libraryId == recent.id && model.total == 1 && model.recents.map(\.id) == [recent.id]
+        }
+        model.close()
+        legacy.bookmark = Data()
+        model.reopen(legacy)
+        try await wait("reject an unverified legacy path") { model.catalog == nil && model.error != nil }
+        guard !fm.fileExists(atPath: folder.appendingPathComponent(".photocarry").path) else {
+            throw CarryError("Read-only recent created a persistent catalog")
+        }
+        print("READ_ONLY_RECENT_AND_LEGACY_BOOKMARK PASS")
     }
 
     @MainActor static func realDrive(_ path: String, model: LibraryModel, host: NSView, window: NSWindow) async throws {
@@ -489,6 +539,7 @@ private final class TestScrollEvent: NSEvent {
                 print("SCANNING_MOUSE PASS")
                 fflush(stdout)
                 try await pageBoundary(source, beside: root)
+                try await readOnlyRecent(source, beside: root)
                 if let path = ProcessInfo.processInfo.environment["PHOTOCARRY_UI_READONLY_ROOT"] {
                     try await realDrive(path, model: model, host: host, window: window)
                 }

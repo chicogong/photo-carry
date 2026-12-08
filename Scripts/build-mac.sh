@@ -28,8 +28,10 @@ for arch in $(lipo -archs "$contents/MacOS/PhotoCarry"); do
     fi
 done
 cp "$binaries/photocarry" "$contents/Helpers/photocarry"
+xcrun strip -S -x "$contents/MacOS/PhotoCarry" "$contents/Helpers/photocarry"
 cp "$project_dir/App/Mac-Info.plist" "$contents/Info.plist"
 cp "$project_dir/App/PhotoCarry.icns" "$project_dir/App/Brand.png" "$contents/Resources/"
+cp "$project_dir/LICENSE" "$project_dir/NOTICE" "$contents/Resources/"
 ditto "$project_dir/App/Samples" "$contents/Resources/Samples"
 codesign --force --sign - "$contents/Helpers/photocarry"
 codesign --force --sign - "$temp_bundle/PhotoCarry.app"

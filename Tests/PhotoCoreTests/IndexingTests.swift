@@ -3,6 +3,51 @@ import Testing
 
 @testable import PhotoCore
 
+@Test func catalogTotalsAndDeepPagesStayExactAcrossWritesAndLegacyReopen() throws {
+    let f = try Fixture()
+    defer { f.remove() }
+    let writer = try Catalog(root: f.url)
+    let reader = try Catalog(root: f.url, access: .existingReadOnly)
+    try writer.db.script("""
+        WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<3004)
+        INSERT INTO assets(id,path,folder,name,stem,kind,size,mtime,inode,seen,taken)
+        SELECT x,printf('A/IMG-%d.jpg',x),'A',printf('IMG-%02d.jpg',x%31),'img',
+               CASE x%2 WHEN 0 THEN 'video' ELSE 'photo' END,1,1,x,'fixture',x%17 FROM n;
+        UPDATE assets SET owner='1' WHERE id='2';
+        UPDATE assets SET kind='sidecar' WHERE id='3';
+        UPDATE assets SET missing=1 WHERE id IN ('4','5');
+        DELETE FROM assets WHERE id IN ('6','7');
+        """)
+    #expect(throws: CarryError.self) {
+        try writer.db.transaction {
+            try writer.db.run("UPDATE assets SET missing=1 WHERE id='1'")
+            throw CarryError("roll back")
+        }
+    }
+    for shelf in [Shelf.all, .videos, .missing] {
+        for order in Order.allCases {
+            var scope = Selection()
+            scope.shelf = shelf
+            scope.order = order
+            var reference = scope
+            reference.search = "IMG-"
+            let count = try reader.count(reference)
+            #expect(try reader.count(scope) == count)
+            for offset in [0, 1024, count / 2, max(0, count - 121), max(0, count - 1), count, count + 7] {
+                #expect(try reader.page(scope, offset: offset) == reader.page(reference, offset: offset))
+            }
+        }
+    }
+    try writer.db.script("""
+        DROP TRIGGER media_totals_insert; DROP TRIGGER media_totals_update; DROP TRIGGER media_totals_delete;
+        DROP TABLE media_totals;
+        """)
+    let legacy = try Catalog(root: f.url, access: .existingReadOnly)
+    #expect(try legacy.count() == 2999)
+    let upgraded = try Catalog(root: f.url, access: .existing)
+    #expect(try upgraded.count() == 2999)
+}
+
 @Test func resumeInsideFolderAndFinishMetadataSeparately() throws {
     let f = try Fixture()
     defer { f.remove() }

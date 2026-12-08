@@ -21,6 +21,7 @@ struct RecentLibrary: Codable, Identifiable {
     var bookmark: Data
     var path: String? = nil
     var source: FolderSource? = nil
+    var transient: Bool? = nil
 }
 
 @MainActor final class LibraryModel: ObservableObject {
@@ -61,6 +62,8 @@ struct RecentLibrary: Codable, Identifiable {
     @Published var reviewMode = false
     @Published private(set) var bookmark: ReviewBookmark?
     @Published private(set) var undoSteps = 0
+    @Published private(set) var reviewReceipt: String?
+    @Published private(set) var advancingFrom: String?
     @Published private var pendingEdits = 0
     var canUndo: Bool { canEdit && (undoSteps > 0 || pendingEdits > 0) }
     var undoHelp: String { "撤销上一次整理（⌘Z）。当前可撤销 " + String(undoSteps) + " 步，最多 20 步。" }
@@ -132,7 +135,8 @@ struct RecentLibrary: Codable, Identifiable {
     private let readOnlySession: Bool
     init(readOnly: Bool = false) { readOnlySession = readOnly }
 
-    func open(_ url: URL, access requested: Catalog.Access = .openOrCreate, expectedID: UUID? = nil, source: FolderSource? = nil) {
+    func open(_ url: URL, access requested: Catalog.Access = .openOrCreate, expectedID: UUID? = nil,
+        source: FolderSource? = nil, replacingRecentID: UUID? = nil) {
         guard !migrating else { return }
         let access: Catalog.Access = readOnlySession ? .existingReadOnly
             : (expectedID != nil && requested == .openOrCreate ? .existing : requested)
@@ -169,7 +173,7 @@ struct RecentLibrary: Codable, Identifiable {
                         }
                     }
                 #endif
-                if access != .existingReadOnly { Task { await remember(url, cat: cat) } }
+                if access != .existingReadOnly { Task { await remember(url, cat: cat, replacing: replacingRecentID) } }
                 guard catalog === cat else { return }
                 let stored = UserDefaults.standard.string(forKey: locationKey) ?? "all|"
                 let parts = stored.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
@@ -187,17 +191,17 @@ struct RecentLibrary: Codable, Identifiable {
             }
         }
     }
-    private func remember(_ url: URL, cat: Catalog) async {
+    private func remember(_ url: URL, cat: Catalog, replacing oldID: UUID?) async {
         guard catalog === cat else { return }
         #if os(macOS)
             let options: URL.BookmarkCreationOptions = [.withSecurityScope]
         #else
             let options: URL.BookmarkCreationOptions = [.minimalBookmark]
         #endif
-        let old = recents.first { $0.id == cat.info.libraryId }
-        recents.removeAll { $0.id == cat.info.libraryId }
+        let old = recents.first { $0.id == cat.info.libraryId || $0.id == oldID }
+        recents.removeAll { $0.id == cat.info.libraryId || $0.id == oldID }
         recents.insert(RecentLibrary(id: cat.info.libraryId, name: cat.info.libraryName, bookmark: old?.bookmark ?? Data(),
-            path: url.path, source: cat.source), at: 0)
+            path: url.path, source: cat.source, transient: cat.transient), at: 0)
         recents = Array(recents.prefix(12))
         saveRecents()
         let data = try? await offMain(priority: .utility) {
@@ -219,7 +223,7 @@ struct RecentLibrary: Codable, Identifiable {
         opening = true
         Task {
             do {
-                let url = try await offMain {
+                let (url, id) = try await offMain {
                     #if os(macOS)
                     let options: [URL.BookmarkResolutionOptions] = [[.withSecurityScope, .withoutUI, .withoutMounting], [.withoutUI, .withoutMounting]]
                     #else
@@ -227,18 +231,25 @@ struct RecentLibrary: Codable, Identifiable {
                     #endif
                     var stale = false
                     for option in options where !recent.bookmark.isEmpty {
-                        if let url = try? URL(resolvingBookmarkData: recent.bookmark, options: option, relativeTo: nil,
-                            bookmarkDataIsStale: &stale), (try? Catalog.verifyLocation(url, id: recent.id, source: recent.source ?? .portable)) != nil { return url }
+                        guard let url = try? URL(resolvingBookmarkData: recent.bookmark, options: option,
+                            relativeTo: nil, bookmarkDataIsStale: &stale) else { continue }
+                        if (try? Catalog.verifyLocation(url, id: recent.id, source: recent.source ?? .portable)) != nil {
+                            return (url, recent.id)
+                        }
+                        // Older releases saved a random ID for a memory-only catalog. Only a resolved
+                        // bookmark to the original read-only folder may upgrade that record.
+                        if recent.transient == nil, !stale, recent.source != .iCloudDrive,
+                            let id = try? Catalog.unindexedReadOnlyID(at: url) { return (url, id) }
                     }
                     if let path = recent.path {
                         let url = URL(fileURLWithPath: path, isDirectory: true)
                         try Catalog.verifyLocation(url, id: recent.id, source: recent.source ?? .portable)
-                        return url
+                        return (url, recent.id)
                     }
                     throw CarryError("请接入「\(recent.name)」所在的硬盘，或从“打开图库”重新选择原目录。")
                 }
                 guard openingToken == token else { return }
-                open(url, expectedID: recent.id, source: recent.source)
+                open(url, expectedID: id, source: recent.source, replacingRecentID: recent.id)
             } catch {
                 if openingToken == token { opening = false; self.error = error.localizedDescription }
             }
@@ -330,6 +341,8 @@ struct RecentLibrary: Codable, Identifiable {
         resumeAfterCancellation = false
     }
     private func scopedReset() {
+        reviewReceipt = nil
+        advancingFrom = nil
         loadedLocation = nil
         bookmark = nil
         topVisibleID = nil
@@ -579,6 +592,8 @@ struct RecentLibrary: Codable, Identifiable {
     func search(_ text: String) {
         guard selection.search != text else { return }
         viewed = nil
+        advancingFrom = nil
+        reviewReceipt = nil
         selection.search = text
         offset = 0
         reload(delay: true)
@@ -594,8 +609,12 @@ struct RecentLibrary: Codable, Identifiable {
         topVisibleID = id
         scrollRequest = ScrollRequest(id: id)
     }
-    func reload(delay: Bool = false, openFirst: Bool = false, openLast: Bool = false) {
+    func reload(delay: Bool = false) {
         guard let cat = catalog else { return }
+        if advancingFrom != nil {
+            refreshAfterFetch = true
+            return
+        }
         browseTask?.cancel()
         let token = UUID()
         queryToken = token
@@ -635,8 +654,6 @@ struct RecentLibrary: Codable, Identifiable {
                 total = count
                 countReady = true
                 pendingBytes = bytes
-                if openFirst, let item = page.first { view(item) }
-                if openLast, let item = page.last { view(item) }
             } catch is CancellationError {} catch {
                 if queryToken == token {
                     loadingPage = false
@@ -645,15 +662,16 @@ struct RecentLibrary: Codable, Identifiable {
             }
         }
     }
-    func go(_ direction: Int, opening: Bool = false) {
+    func go(_ direction: Int) {
         let next = offset + pageSize * direction
         guard next >= 0, next < total else { return }
         offset = next
         selectedID = nil
-        reload(openFirst: opening && direction > 0, openLast: opening && direction < 0)
+        reload()
         persist()
     }
     func view(_ asset: Asset) {
+        if advancingFrom != nil { advancingFrom = nil }
         viewed = asset
         selectedID = asset.id
         if let i = media.firstIndex(where: { $0.id == asset.id }) {
@@ -664,9 +682,11 @@ struct RecentLibrary: Codable, Identifiable {
     func returnToGrid() {
         guard let viewed else { return }
         self.viewed = nil
+        advancingFrom = nil
         selectedID = viewed.id
         scrollRequest = ScrollRequest(id: viewed.id, revealOnly: true)
         persist()
+        if catalog?.source.isCloud == true { reload() }
     }
 
     func resumeBookmark() {
@@ -686,7 +706,12 @@ struct RecentLibrary: Codable, Identifiable {
         loadingPage = true
         browseTask = Task {
             defer {
-                if queryToken == token { loadingPage = false; fetching = false }
+                if queryToken == token {
+                    loadingPage = false
+                    fetching = false
+                    if advancingFrom == startingItem && advancingFrom != nil { advancingFrom = nil }
+                    if refreshAfterFetch { refreshAfterFetch = false; reload() }
+                }
             }
             do {
                 let (page, start, i, count) = try await offMain {
@@ -703,17 +728,22 @@ struct RecentLibrary: Codable, Identifiable {
                 countReady = true
                 display(page, scope: scope, offset: start)
                 if page.indices.contains(i) { view(page[i]) }
-                else { bookmark = nil; persist(now: true) }
+                else { viewed = nil; bookmark = nil; persist(now: true) }
             } catch { if queryToken == token { self.error = error.localizedDescription } }
         }
     }
 
     func advance(_ step: Int) {
-        guard let current = viewed, let i = media.firstIndex(where: { $0.id == current.id }) else { return }
-        if media.indices.contains(i + step) { view(media[i + step]) } else { go(step, opening: true) }
+        guard advancingFrom == nil, let cat = catalog, let current = viewed,
+              let i = media.firstIndex(where: { $0.id == current.id }) else { return }
+        let target = i + step
+        if media.indices.contains(target) { view(media[target]) }
+        else if (0..<total).contains(offset + target) {
+            openPosition(offset + target, scope: selection, cat: cat)
+        }
     }
     func mark(_ action: ReviewAction) {
-        guard let cat = catalog, canEdit, var item = viewed, let i = media.firstIndex(where: { $0.id == item.id })
+        guard let cat = catalog, canEdit, advancingFrom == nil, var item = viewed, !item.missing, let i = media.firstIndex(where: { $0.id == item.id })
         else { return }
         switch action {
         case .favorite: item.favorite.toggle()
@@ -745,7 +775,9 @@ struct RecentLibrary: Codable, Identifiable {
         } else if let next {
             view(next)
         } else if hasFollowing {
-            viewed = nil
+            // Keep the preview presented while the write and next-page lookup finish.
+            advancingFrom = item.id
+            viewed = item
         } else {
             bookmark = ReviewBookmark(item: item, index: rank, scope: scope, completed: true)
             viewed = nil
@@ -753,7 +785,15 @@ struct RecentLibrary: Codable, Identifiable {
             notice = "已整理到最后一项"
             persist(now: true)
         }
-        let crossPage = next == nil && hasFollowing && !(action == .favorite && !leaves)
+        let summary: String
+        switch action {
+        case .pending: summary = "已加入待删除"
+        case .keep: summary = "已保留"
+        case .restore: summary = "已移出待删除"
+        case .favorite: summary = item.favorite ? "已收藏" : "已取消收藏"
+        }
+        reviewReceipt = summary + " · " + item.name
+        let crossPage = advancingFrom == before
         pendingEdits += 1
         reviewTask = Task {
             await previous?.value
@@ -764,14 +804,18 @@ struct RecentLibrary: Codable, Identifiable {
                 undoSteps = count
             } catch {
                 if catalog === cat {
+                    reviewReceipt = nil
+                    if advancingFrom == before { advancingFrom = nil }
                     self.error = error.localizedDescription
-                    reload()
+                    if selection == scope && viewed?.id == before { openPosition(rank, id: before, scope: scope, cat: cat) }
+                    else { reload() }
                 }
                 return
             }
-            guard catalog === cat, selection == scope, pendingEdits == 1 else { return }
-            if crossPage && viewed == nil { openPosition(leaves ? rank : rank + 1, scope: scope, cat: cat) }
-            else if viewed == nil || leaves || !countReady { reload() }
+            guard catalog === cat, selection == scope else { return }
+            if crossPage, advancingFrom == before, viewed?.id == before {
+                openPosition(leaves ? rank : rank + 1, scope: scope, cat: cat)
+            } else if pendingEdits == 1 && (viewed == nil || leaves || !countReady) { reload() }
         }
     }
     func restorePending() {
@@ -785,6 +829,7 @@ struct RecentLibrary: Codable, Identifiable {
                 let count = try await offMain { try cat.restorePending(); return try cat.undoCount() }
                 guard catalog === cat else { return }
                 undoSteps = count
+                reviewReceipt = nil
                 notice = "已恢复全部标记"
                 reload()
             } catch { if catalog === cat { self.error = error.localizedDescription } }
@@ -811,6 +856,7 @@ struct RecentLibrary: Codable, Identifiable {
                 } else {
                     change(a.missing ? .missing : .all, reveal: a.id)
                 }
+                reviewReceipt = "已撤销 · " + a.name
                 notice = "已撤销整理"
             } catch { if catalog === cat { self.error = error.localizedDescription } }
         }
@@ -863,6 +909,7 @@ struct RecentLibrary: Codable, Identifiable {
                 let result = try await offMain { try body(cat) }
                 if catalog === cat {
                     lastExport = result
+                    reviewReceipt = nil
                     notice = message + (result?.lastPathComponent ?? "")
                     reload()
                 }
