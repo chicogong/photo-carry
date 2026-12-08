@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="$language">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#faf9f4">
+  <title>$title</title>
+  <meta name="description" content="$description">
+  <link rel="canonical" href="$canonical">
+  <link rel="alternate" hreflang="en" href="$base">
+  <link rel="alternate" hreflang="zh-Hans" href="${base}zh/">
+  <link rel="alternate" hreflang="x-default" href="$base">
+  <link rel="sitemap" type="application/xml" href="${base}sitemap.xml">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="PhotoCarry">
+  <meta property="og:title" content="$title">
+  <meta property="og:description" content="$description">
+  <meta property="og:url" content="$canonical">
+  <meta property="og:locale" content="$og_locale">
+  <meta property="og:locale:alternate" content="$other_locale">
+  <meta property="og:image" content="${base}assets/share.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="PhotoCarry · Mac · iPhone · iPad">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" type="image/png" href="${path}assets/brand.png">
+  <link rel="apple-touch-icon" href="${path}assets/brand.png">
+  <link rel="stylesheet" href="${path}style.css">
+  <script defer src="${path}preview.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#content">$skip</a>
+  <header class="masthead">
+    <div class="wrap nav-layout">
+      <a class="wordmark" href="$home" aria-label="$home_label"><img width="40" height="40" src="${path}assets/brand.png" alt="">PhotoCarry</a>
+      <nav aria-label="$nav_label">
+        <a class="section-link" href="#gallery">$nav_gallery</a>
+        <a class="section-link" href="#install">$nav_install</a>
+        <a href="$repo">GitHub</a>
+        <a class="language-link" href="$other_url" hreflang="$other_lang" lang="$other_lang">$other_language</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="content">
+    <section class="hero wrap" aria-labelledby="headline">
+      <div class="hero-copy">
+        <p class="platforms">$platforms</p>
+        <h1 id="headline"><span>$hero_first</span><em>$hero_second</em></h1>
+        <p class="intro">$hero_body</p>
+        <div class="hero-actions">
+          <a class="button solid" href="$mac_url">$download_mac</a>
+          <a class="button outline" href="#iphone">$mobile_setup</a>
+        </div>
+        <p class="requirement">$mac_requirement</p>
+      </div>
+      <figure class="sample-figure">
+        <div class="photo-desk">
+          <div class="print ridge"><img width="512" height="512" src="${path}assets/ridges.jpg" alt="$mountain_alt"></div>
+          <div class="print lake"><img width="512" height="512" fetchpriority="high" src="${path}assets/lake.jpg" alt="$lake_alt"><span>$lake_caption</span></div>
+          <div class="print coast"><img width="512" height="512" src="${path}assets/lighthouse.jpg" alt="$coast_alt"><span>$coast_caption</span></div>
+        </div>
+        <figcaption>$sample_caption</figcaption>
+      </figure>
+    </section>
+
+    <section class="gallery-section" id="gallery" aria-labelledby="gallery-title">
+      <div class="wrap">
+        <div class="section-top">
+          <h2 id="gallery-title">$gallery_title</h2>
+          <div class="preview-tabs" role="tablist" aria-label="$preview_label" hidden>
+            <button id="mac-tab" type="button" role="tab" aria-selected="true" aria-controls="mac-preview">$mac_tab</button>
+            <button id="phone-tab" type="button" role="tab" aria-selected="false" aria-controls="phone-preview" tabindex="-1">$phone_tab</button>
+          </div>
+        </div>
+        <div class="gallery-layout">
+          <div class="devices">
+            <figure id="mac-preview" class="preview mac-preview">
+              <div class="screen-stage"><img width="1450" height="958" loading="lazy" src="${path}assets/mac-gallery.jpg" alt="$mac_alt"></div>
+              <figcaption>$mac_caption</figcaption>
+            </figure>
+            <figure id="phone-preview" class="preview phone-preview">
+              <div class="screen-stage"><img width="575" height="1250" loading="lazy" src="${path}assets/iphone-gallery.jpg" alt="$phone_alt"><img width="575" height="1250" loading="lazy" src="${path}assets/iphone-video.jpg" alt="$video_alt"></div>
+              <figcaption>$phone_caption</figcaption>
+            </figure>
+          </div>
+          <div class="features">
+            <div><h3>$browse_title</h3><p>$browse_body</p></div>
+            <div><h3>$review_title</h3><p>$review_body</p></div>
+            <div><h3>$cloud_title</h3><p>$cloud_body</p></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="install" class="install-section" aria-labelledby="install-title">
+      <div class="wrap">
+        <div class="section-top">
+          <h2 id="install-title">$install_title</h2>
+          <a class="release-link" href="$release_url">$release_label $tag</a>
+        </div>
+        <div class="install-grid">
+          <div id="mac"><h3>$mac_title</h3><p class="install-spec">$mac_requirement</p>
+            <p class="install-copy">$mac_install</p>
+            <div class="install-actions"><a class="button light" href="$mac_url">$download_mac</a><a class="text-link" href="$apple_help">$mac_help</a></div>
+          </div>
+          <div id="iphone"><h3>$phone_title</h3><p class="install-spec">$phone_requirement</p>
+            <p class="install-copy">$phone_install</p>
+            <div class="install-actions"><a class="button light" href="$guide_url">$iphone_guide</a><a class="text-link" href="$ipa_url">$ipa_download</a></div>
+          </div>
+        </div>
+        <div class="release-files"><a href="$source_url">$source_download</a><a href="$sums_url">$checksums</a><a href="${repo}/releases">$all_releases</a></div>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap page-footer">
+    <a class="wordmark small" href="$home"><img width="30" height="30" src="${path}assets/brand.png" alt="">PhotoCarry</a>
+    <div><a href="$readme_url">$readme</a><a href="${repo}/blob/main/LICENSE">$license</a><a href="${repo}/blob/main/NOTICE">$credits</a><a href="${repo}/issues">$issue</a></div>
+  </footer>
+</body>
+</html>
