@@ -16,3 +16,9 @@ The PhotoCarry name, logo and application icons are reserved brand assets.
 They may be redistributed unchanged with the project's source, builds and
 screenshots describing the project. A separate product or fork must obtain
 permission to use them as its own brand.
+
+The landing page uses the Instrument Serif and DM Sans typefaces under the
+SIL Open Font License 1.1. The font licenses and their copyright notices
+are included in site/fonts/ and in the deployed site's fonts/ directory.
+The landing page text, photographs and share image follow the documentation
+and demonstration media terms above. The brand terms also apply there.

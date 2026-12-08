@@ -2,9 +2,15 @@
 
 # PhotoCarry · 随身硬盘相册
 
-把硬盘插到 Mac 或 iPhone，直接浏览文件夹里的照片和视频。收藏、整理和上次浏览的位置可以随硬盘携带。iPhone 也能从 iCloud 云盘打开图库。
+**简体中文** · [English](README.en.md)
 
-[下载已发布版本](https://github.com/chicogong/photo-carry/releases/latest) · [iPhone 安装](#在-iphone-上安装) · [开发与测试](#工程与验证) · [性能实测](Docs/验证.md) · [许可证](#许可证)
+[![Mac 和 iPhone 构建与测试](https://github.com/chicogong/photo-carry/actions/workflows/iphone.yml/badge.svg?branch=main)](https://github.com/chicogong/photo-carry/actions/workflows/iphone.yml)
+[![正式版本](https://img.shields.io/github/v/release/chicogong/photo-carry?label=release&color=176451)](https://github.com/chicogong/photo-carry/releases/latest)
+[![源码许可证 MPL-2.0](https://img.shields.io/badge/license-MPL--2.0-36564c)](LICENSE)
+
+把硬盘插到 Mac、iPhone 或 iPad，直接浏览文件夹里的照片和视频。收藏、整理标记和上次浏览的位置可以随硬盘携带。iPhone 和 iPad 也能从 iCloud 云盘打开图库。
+
+**[产品主页与演示](https://realtime-ai.chat/photo-carry/zh/)** · [下载 Mac 版 0.6.1](https://github.com/chicogong/photo-carry/releases/download/v0.6.1/PhotoCarry-0.6.1-macOS-arm64.zip) · [iPhone / iPad 安装](#在-iphone-上安装) · [所有版本](https://github.com/chicogong/photo-carry/releases) · [开发与测试](#工程与验证)
 
 ![Mac 上的 PhotoCarry 示例图库](Docs/图库预览.jpg)
 
@@ -22,15 +28,21 @@
 
 <p align="center"><img src="Docs/iPhone图库.jpg" alt="iPhone 的双列图库" width="245">&nbsp;&nbsp;<img src="Docs/iPhone视频.jpg" alt="iPhone 上的系统视频播放器和文件信息" width="245"></p>
 
+## 在 Mac 上安装
+
+下载 Apple 芯片版 ZIP，解压后将 `PhotoCarry.app` 放入「应用程序」。需要 macOS 27.2 或更新版本。安装包使用临时签名，未经 Apple 公证。首次启动可能被 macOS 拦截。先将发布页的 `SHA256SUMS` 下载到同一目录，运行 `shasum -a 256 -c SHA256SUMS --ignore-missing` 核对下载文件，再按 Apple 的「隐私与安全性」指引确认是否打开。[安装包与校验文件](https://github.com/chicogong/photo-carry/releases/tag/v0.6.1) · [Apple 首次打开说明](https://support.apple.com/zh-cn/102445)
+
 ## 在 iPhone 上安装
 
-1. 在 Mac 上检出本仓库，或从 Releases 下载并解压源码。
+需要 iOS 或 iPadOS 27.2 或更新版本，建议使用 Xcode 安装。
+
+1. 在 Mac 上检出本仓库，或[下载 0.6.1 源码包](https://github.com/chicogong/photo-carry/releases/download/v0.6.1/PhotoCarry-0.6.1-source.zip)并解压。
 2. 用 **Xcode 27.2 或更新版本**打开 `PhotoCarry.xcodeproj`，选择 **PhotoCarry** 方案，在 **Signing & Capabilities** 选择自己的 Team。如果标识已被占用，改为自己的 Bundle Identifier。
-3. 选择已信任并配对的 iPhone 作为运行目标，按 **⌘R**。首次配对按系统提示开启开发者模式。已配对后可通过同一 Wi-Fi 安装。Release 附带的 `iPhone-unsigned.ipa` 供自行签名。
+3. 选择已信任并配对的 iPhone 作为运行目标，按 **⌘R**。首次配对按系统提示开启开发者模式。已配对后可通过同一 Wi-Fi 安装。发布页另有[未签名 IPA](https://github.com/chicogong/photo-carry/releases/download/v0.6.1/PhotoCarry-0.6.1-iPhone-unsigned.ipa)，供已有签名流程的用户自行签名后安装。
 
-也可在已配置签名的 Mac 上运行 `Scripts/install-iphone.sh 开发团队ID [手机UDID]`。硬盘需要出现在「文件 → 浏览 → 位置」中，连接线须支持数据传输。[Apple 真机运行说明](https://developer.apple.com/documentation/xcode/running-your-app-on-simulated-or-physical-devices) · [iPhone 外接存储](https://support.apple.com/guide/iphone/iph95baac91f/ios)
+也可在已配置签名的 Mac 上运行 `Scripts/install-iphone.sh 开发团队ID [手机UDID]`。硬盘需要出现在「文件 → 浏览 → 位置」中，连接线须支持数据传输。[Apple 真机运行说明](https://developer.apple.com/documentation/xcode/running-your-app-on-simulated-or-physical-devices) · [iPhone 外接存储](https://support.apple.com/zh-cn/guide/iphone/iph95baac91f/27/ios/27)
 
-Mac 包使用本地临时签名。另一台 Mac 可能要求确认开发者和移动卷访问权限。只读查看已索引的 T7，可以运行 `open -n "/Volumes/T7/PhotoCarry.app" --args --read-only`。[Apple 的首次打开说明](https://support.apple.com/zh-cn/102445)
+若 Mac 应用放在移动硬盘根目录，可用 `open -n "/Volumes/T7/PhotoCarry.app" --args --read-only` 以只读模式打开。
 
 ## 整理一张照片
 
@@ -116,7 +128,7 @@ Mac 与 iPhone 共用 PhotoCore 的 SQLite 索引、增量扫描、资源配对�
 | 在同一份百万项索引上对比两个代码版本 | `Scripts/benchmark-browsing.sh v0.6.0` |
 | 构建 iPhone 设备包、运行模拟器用例 | `Scripts/build-iphone.sh`、`Scripts/test-iphone.sh` |
 
-提交问题时，请附系统版本、PhotoCarry 构建号、图库来源和可复现步骤。可用内置示例或临时目录重现。涉及原件读写的代码改动须核对操作前后的原件路径和文件哈希。[贡献与发布检查](CONTRIBUTING.md)
+提交问题时，请附系统版本、PhotoCarry 构建号、图库来源和可复现步骤。可用内置示例或临时目录重现。涉及原件读写的代码改动须核对操作前后的原件路径和文件哈希。[贡献与发布检查](CONTRIBUTING.md) · [落地页本地预览](CONTRIBUTING.md#项目主页)
 
 ## 许可证
 
