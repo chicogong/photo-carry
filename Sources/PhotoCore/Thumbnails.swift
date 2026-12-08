@@ -19,6 +19,14 @@ public final class Thumbnails: @unchecked Sendable {
         q.qualityOfService = .userInitiated
         return q
     }()
+    // A speculative decode of a large original must not queue ahead of a photo the user opens.
+    private let prefetchQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "PhotoCarry neighboring previews"
+        queue.maxConcurrentOperationCount = 1
+        queue.qualityOfService = .utility
+        return queue
+    }()
     private let memory = NSCache<NSString, CGImage>()
     private init() {
         #if os(iOS)
@@ -108,7 +116,8 @@ public final class Thumbnails: @unchecked Sendable {
                         gate.finish(img)
                     }
                     gate.install(operation, continuation)
-                    (pixels > 512 ? self.previewQueue : self.queue).addOperation(operation)
+                    let target = pixels <= 512 ? self.queue : (openedByUser ? self.previewQueue : self.prefetchQueue)
+                    target.addOperation(operation)
                 }
             }, onCancel: { gate.cancel() })
     }

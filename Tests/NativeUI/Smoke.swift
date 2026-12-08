@@ -254,6 +254,9 @@ private final class TestScrollEvent: NSEvent {
         let items = try cat.page(model.selection, limit: 123)
         model.view(items[119])
         model.mark(.restore)
+        guard model.viewed?.id == items[119].id else { throw CarryError("Cross-page review dismissed the viewer") }
+        model.mark(.keep)
+        model.reload()
         try await wait("a removed item does not skip the first item beyond the old page") {
             model.viewed?.id == items[120].id && model.total == 122 && model.bookmark?.index == 119
         }
@@ -265,6 +268,19 @@ private final class TestScrollEvent: NSEvent {
         try await wait("resume exact boundary item") { model.viewed?.id == items[120].id }
         model.undo()
         try await wait("undo after restart restores removed item and focus") { model.viewed?.id == items[119].id }
+        model.change(.all)
+        try await wait("normal page loaded") { model.countReady && model.media.count == 120 }
+        model.view(items[119])
+        model.advance(1)
+        try await wait("next page opens at the next photo") { model.viewed?.id == items[120].id && model.offset == 120 }
+        model.advance(-1)
+        try await wait("previous page opens at its last photo") { model.viewed?.id == items[119].id && model.offset == 0 }
+        model.mark(.keep)
+        model.returnToGrid()
+        try await wait("the final mark finished after leaving") {
+            (try? cat.asset(id: items[119].id)?.review) == "keep" && !model.loadingPage
+        }
+        guard model.viewed == nil else { throw CarryError("An outstanding mark reopened the viewer after leaving") }
         model.close()
         print("REVIEW_PAGE_BOUNDARY_AND_REOPEN PASS")
     }

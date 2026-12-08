@@ -59,7 +59,7 @@ struct ShellView: View {
                         Tab("整理", systemImage: "checklist", value: 2) {
                             NavigationStack { ReviewPanel(model: model) }
                         }
-                    }
+                    }.accessibilityHidden(model.viewed != nil)
                 #endif
             }
         }
@@ -293,6 +293,7 @@ struct ReviewPanel: View {
             ForEach([Shelf.pending, .kept, .favorites], id: \.self) { s in
                 Button {
                     model.change(s)
+                    model.reviewMode = model.canEdit && (s == .pending || s == .kept)
                     model.mobileTab = 0
                 } label: {
                     Label(s.title, systemImage: s.symbol)

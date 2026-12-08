@@ -43,7 +43,7 @@ struct GalleryView: View {
                     PhoneGrid(model: model).id(model.selection.key + "-\(model.offset)")
                 }
             #endif
-            if model.scanning || model.paused || !model.notice.isEmpty || model.total > model.pageSize || model.catalog?.readOnly == true || model.lastExport != nil {
+            if model.scanning || model.paused || !model.notice.isEmpty || model.total > model.pageSize || model.catalog?.readOnly == true || model.lastExport != nil || gridReceipt != nil {
             HStack(spacing: 7) {
                 if model.scanning {
                     ProgressView().controlSize(.mini)
@@ -52,7 +52,14 @@ struct GalleryView: View {
                 } else {
                     Image(systemName: model.catalog?.readOnly == true ? "lock" : "checkmark.circle").foregroundStyle(
                         .secondary)
-                    Text(model.notice.isEmpty ? (model.paused ? "扫描已暂停" : "图库已打开") : model.notice).lineLimit(1)
+                    #if os(iOS)
+                    if let receipt = gridReceipt {
+                        Text(receipt).lineLimit(1).truncationMode(.middle).accessibilityIdentifier("review-feedback")
+                        if model.canUndo { Button("撤销") { model.undo() }.buttonStyle(.borderless).phoneTapTarget() }
+                    } else { statusText }
+                    #else
+                    statusText
+                    #endif
                     if model.paused { Button("继续") { model.startScan() }.buttonStyle(.borderless) }
                 }
                 #if os(iOS)
@@ -115,6 +122,16 @@ struct GalleryView: View {
                 model.restorePending()
             }
         }
+    }
+    private var gridReceipt: String? {
+        #if os(iOS)
+        return model.viewed == nil ? model.reviewReceipt : nil
+        #else
+        return nil
+        #endif
+    }
+    private var statusText: some View {
+        Text(model.notice.isEmpty ? (model.paused ? "扫描已暂停" : "图库已打开") : model.notice).lineLimit(1)
     }
     private var reviewShelf: Bool { [.favorites, .pending].contains(model.selection.shelf) }
 
@@ -258,12 +275,14 @@ private struct PhoneGrid: View {
                                 ThumbnailCell(
                                     item: item, cat: cat, selected: item.id == model.selectedID,
                                     returnedFromPreview: cat.source.isCloud && model.viewed == nil && item.id == model.selectedID)
+                                    .equatable()
                             }.buttonStyle(.plain).contentShape(Rectangle())
                                 .accessibilityLabel(item.name).id(item.id)
                         }
                     }
                 }.scrollTargetLayout()
             }.contentMargins(.horizontal, GalleryLayout.inset, for: .scrollContent)
+            .accessibilityIdentifier("photo-grid")
             .scrollPosition(id: $firstVisibleID)
             .onChange(of: firstVisibleID) { _, id in
                 guard model.viewed == nil, let id, model.topVisibleID != id else { return }
@@ -289,11 +308,16 @@ private struct PhoneGrid: View {
 }
 #endif
 
-struct ThumbnailCell: View {
+struct ThumbnailCell: View, Equatable {
     let item: Asset
     let cat: Catalog
     let selected: Bool
     let returnedFromPreview: Bool
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.cat === rhs.cat && lhs.item == rhs.item && lhs.selected == rhs.selected
+            && lhs.returnedFromPreview == rhs.returnedFromPreview
+    }
+
     @ViewState private var img: CGImage?
     var body: some View {
         Rectangle().fill(.quaternary).aspectRatio(1, contentMode: .fit).overlay {
