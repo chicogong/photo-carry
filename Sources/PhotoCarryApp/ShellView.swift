@@ -206,7 +206,10 @@ struct SidePanel: View {
     @ObservedObject var model: LibraryModel
     var body: some View {
         if let cat = model.catalog {
-            FolderOutline(model: model, catalog: cat, revision: model.revision, selection: model.selection)
+            FolderOutline(
+                model: model, catalog: cat, revision: model.revision, selection: model.selection,
+                collections: model.collections, shelfCounts: model.shelfCounts
+            )
                 .id(cat.info.libraryId)
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     HStack {

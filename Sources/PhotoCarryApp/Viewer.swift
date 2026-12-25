@@ -45,6 +45,7 @@ struct Viewer: View {
     @ViewState private var pan = CGSize.zero
     @ViewState private var startPan = CGSize.zero
     @ViewState private var companions = [Resource]()
+    @ViewState private var relations: AssetRelations?
     @ViewState private var prefetch: Task<Void, Never>?
     @FocusState private var focused: Bool
     var body: some View {
@@ -79,28 +80,75 @@ struct Viewer: View {
             #endif
             Divider()
             if model.showInfo, renderedID == item.id {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(item.relativePath).font(.callout.weight(.medium)).textSelection(.enabled)
-                    Text(
-                        "\(item.captureDate.formatted())  ·  \(fileSize)"
-                    )
-                    if let lat = item.latitude, let lon = item.longitude {
-                        Text(String(format: "GPS  %.5f, %.5f", lat, lon))
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(item.name).font(.callout.weight(.semibold)).textSelection(.enabled)
+                            if let px = relations?.pixelSize {
+                                Text("\(px.width) × \(px.height)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            }
+                            if item.isVideo, !videoDetails.isEmpty {
+                                Text(videoDetails.joined(separator: " · ")).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if let source {
+                                #if os(macOS)
+                                    Button("在 Finder 中显示原件") { NSWorkspace.shared.activateFileViewerSelecting([source]) }
+                                        .controlSize(.small)
+                                #else
+                                    ShareLink(item: source) { Label("在文件中打开或共享原件", systemImage: "square.and.arrow.up") }
+                                #endif
+                            }
+                        }
+                        HStack(spacing: 12) {
+                            Text("\(item.captureDate.formatted())  ·  \(fileSize)")
+                            if let lat = item.latitude, let lon = item.longitude {
+                                Text(String(format: "GPS %.5f, %.5f", lat, lon))
+                            }
+                        }.textSelection(.enabled)
+                        HStack(spacing: 6) {
+                            Text("原件路径:").foregroundStyle(.tertiary)
+                            Text(item.relativePath).textSelection(.enabled)
+                        }
+                        if companions.count > 1 {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("配对与伴随文件 (\(companions.count))").font(.caption.weight(.medium)).foregroundStyle(.primary)
+                                ForEach(companions, id: \.relativePath) { res in
+                                    HStack(spacing: 6) {
+                                        Text(roleTitle(res.role)).foregroundStyle(.tertiary)
+                                        Text((res.relativePath as NSString).lastPathComponent).lineLimit(1).truncationMode(.middle)
+                                        Text(ByteCountFormatter.string(fromByteCount: res.size, countStyle: .file)).monospacedDigit().foregroundStyle(.tertiary)
+                                        if let orig = res.originalFilename, !orig.isEmpty {
+                                            Text("原名: \(orig)").foregroundStyle(.tertiary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let rel = relations {
+                                if !rel.albums.isEmpty || !rel.shortcutFolders.isEmpty {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("相簿与快捷引用关系").font(.caption.weight(.medium)).foregroundStyle(.primary)
+                                    FlowChips(items:
+                                        rel.albums.map { RelationChip(icon: "rectangle.stack", title: ($0 as NSString).lastPathComponent, full: $0, isAlbum: true) }
+                                        + rel.shortcutFolders.map { RelationChip(icon: "photo.stack", title: ($0 as NSString).lastPathComponent, full: $0, isAlbum: false) }
+                                    ) { chip in
+                                        if chip.isAlbum {
+                                            model.change(.all, album: chip.full)
+                                        } else {
+                                            model.change(.all, folder: chip.full)
+                                        }
+                                    }
+                                }
+                            }
+                            if rel.linkedDevices > 0 {
+                                Text("已关联 Apple 相册设备记录：\(rel.linkedDevices) 处")
+                            }
+                        }
                     }
-                    if companions.count > 1 {
-                        Text(
-                            companions.map { ($0.relativePath as NSString).lastPathComponent }.joined(
-                                separator: "  ·  ")
-                        ).lineLimit(3)
-                    }
-                    if let source {
-                        #if os(macOS)
-                            Button("在 Finder 中显示原件") { NSWorkspace.shared.activateFileViewerSelecting([source]) }
-                        #else
-                            ShareLink(item: source) { Label("在文件中打开或共享原件", systemImage: "square.and.arrow.up") }
-                        #endif
-                    }
-                }.font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(14)
+                    .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(14)
+                }
+                .frame(maxHeight: 210)
             }
             if item.isVideo {
                 Text(([fileSize] + (renderedID == item.id ? videoDetails : [])).joined(separator: " · "))
@@ -253,10 +301,16 @@ struct Viewer: View {
         }
         .task(id: model.showInfo ? item.id : nil) {
             companions = []
+            relations = nil
             guard model.showInfo else { return }
             let id = item.id
-            if let resources = try? await offMain({ try catalog.resources(for: id) }),
-                !Task.isCancelled, model.viewed?.id == id { companions = resources }
+            let current = item
+            if let rel = try? await offMain({ try catalog.relations(for: current) }),
+                !Task.isCancelled, model.viewed?.id == id
+            {
+                relations = rel
+                companions = rel.resources
+            }
         }
         .onKeyPress(phases: .down) { key in
             switch key.key {
@@ -501,5 +555,41 @@ struct Viewer: View {
         } label: {
             Label("撤销", systemImage: "arrow.uturn.backward").phoneTapTarget()
         }.help(model.undoHelp).accessibilityHint(model.undoHelp).disabled(!model.canUndo)
+    }
+
+    private func roleTitle(_ role: String) -> String {
+        switch role {
+        case "original": return "主原件"
+        case "pairedVideo": return "Live实况视频"
+        case "alternatePhoto": return "RAW原片"
+        default: return "附属文件"
+        }
+    }
+}
+
+private struct RelationChip: Identifiable {
+    let icon: String
+    let title: String
+    let full: String
+    let isAlbum: Bool
+    var id: String { (isAlbum ? "a:" : "f:") + full }
+}
+
+private struct FlowChips: View {
+    let items: [RelationChip]
+    let tap: (RelationChip) -> Void
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(items) { chip in
+                    Button { tap(chip) } label: {
+                        Label(chip.title, systemImage: chip.icon).lineLimit(1)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help(chip.full)
+                }
+            }
+        }
     }
 }

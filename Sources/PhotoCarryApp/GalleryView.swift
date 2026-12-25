@@ -86,7 +86,7 @@ struct GalleryView: View {
             }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, GalleryLayout.inset).padding(.vertical, 6)
             }
         }.background(.background)
-        .searchable(text: $model.findText, prompt: "搜索文件名或路径")
+        .searchable(text: $model.findText, prompt: "搜索文件名、路径、相簿或来源")
         .onChange(of: model.findText) { _, text in model.search(text) }
         #if os(iOS)
         .navigationTitle(model.title)
@@ -101,11 +101,22 @@ struct GalleryView: View {
                         Button { reviewOriginals = true } label: { Label("核对待删除原件", systemImage: "checklist") }
                             .help("核对每个文件夹的清单，在 Finder 中选中真正的原件")
                     }
+                    if model.selection.folder?.isEmpty == false {
+                        Button { model.toggleIncludeSubfolders() } label: {
+                            Label(
+                                model.selection.includeSubfolders ? "仅看本层" : "包含子文件夹",
+                                systemImage: model.selection.includeSubfolders ? "square.stack.3d.up" : "folder")
+                        }
+                        .help(model.selection.includeSubfolders ? "当前包含子文件夹，点击切换为仅看当前层文件" : "当前仅看本层文件，点击切换为包含子文件夹")
+                    }
                     Button {
                         if reviewShelf { model.showReviewFolder(model.selection.shelf) }
                         else { model.showFolder(model.selection.folder) }
                     } label: { Label(reviewShelf ? "打开快捷方式文件夹" : "在 Finder 中打开", systemImage: "folder") }
                     .help(reviewShelf ? "打开硬盘上的快捷方式文件夹。删除其中的链接会保留原件。" : "在 Finder 中打开当前位置")
+                    Button { model.startScan() } label: { Label("刷新索引", systemImage: "arrow.clockwise") }
+                        .disabled(model.scanning || model.migrating || (model.catalog?.readOnly == true && model.catalog?.transient != true))
+                        .help(model.scanning ? "正在刷新索引…" : "重新扫描硬盘上新增或改动的目录与照片")
                     #endif
                     timeline
                     options

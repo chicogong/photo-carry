@@ -60,6 +60,8 @@ struct RecentLibrary: Codable, Identifiable {
     @Published var revision = 0
     @Published var showInfo = false
     @Published var reviewMode = false
+    @Published private(set) var collections = [RelationCollection]()
+    @Published private(set) var shelfCounts = [Shelf: Int]()
     @Published private(set) var bookmark: ReviewBookmark?
     @Published private(set) var undoSteps = 0
     @Published private(set) var reviewReceipt: String?
@@ -78,6 +80,7 @@ struct RecentLibrary: Codable, Identifiable {
     @Published private(set) var checkingLinks = false
     private var linkTask: Task<Void, Never>?
     private var scopeTask: Task<Void, Never>?
+    private var metaTask: Task<Void, Never>?
     private var openingToken = UUID()
     private var queryToken = UUID()
     private var fetching = false
@@ -121,11 +124,16 @@ struct RecentLibrary: Codable, Identifiable {
         }
     #endif
     var canEdit: Bool { catalog != nil && catalog?.readOnly == false && !migrating }
-    var title: String { selection.folder.map { ($0 as NSString).lastPathComponent } ?? selection.shelf.title }
+    var title: String {
+        selection.album.map { ($0 as NSString).lastPathComponent }
+            ?? selection.folder.map { ($0 as NSString).lastPathComponent }
+            ?? selection.shelf.title
+    }
 
     var countLabel: String {
         guard countReady, !checkingLinks || total > 0 else { return "正在读取…" }
         var text = "\(total.formatted()) 个项目"
+        if selection.folder?.isEmpty == false && !selection.includeSubfolders { text += " · 仅本层" }
         if selection.shelf == .pending {
             text += " · " + ByteCountFormatter.string(fromByteCount: pendingBytes, countStyle: .file)
         }
@@ -176,11 +184,14 @@ struct RecentLibrary: Codable, Identifiable {
                 if access != .existingReadOnly { Task { await remember(url, cat: cat, replacing: replacingRecentID) } }
                 guard catalog === cat else { return }
                 let stored = UserDefaults.standard.string(forKey: locationKey) ?? "all|"
-                let parts = stored.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
-                change(
-                    Shelf(rawValue: String(parts[0])) ?? .all,
-                    folder: parts.count == 2 && !parts[1].isEmpty ? String(parts[1]) : nil)
+                let parts = stored.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+                let savedShelf = parts.first.flatMap(Shelf.init(rawValue:)) ?? .all
+                let savedFolder = parts.count >= 2 && !parts[1].isEmpty ? parts[1] : nil
+                let savedAlbum = parts.dropFirst(2).first { $0.hasPrefix("album:") }.map { String($0.dropFirst(6)) }
+                let savedDirect = parts.dropFirst(2).contains("direct")
+                change(savedShelf, folder: savedFolder, album: savedAlbum, includeSubfolders: !savedDirect)
                 paused = UserDefaults.standard.bool(forKey: pauseKey) && work != .none
+                refreshSidebarMeta(in: cat, inspectChanges: work == .none && !paused)
                 if !paused, work != .none { startScan(metadataOnly: work == .metadata) }
                 if work == .none, !cat.readOnly { checkFolderOnReturn() }
             } catch {
@@ -307,6 +318,7 @@ struct RecentLibrary: Codable, Identifiable {
         scanTask?.cancel()
         browseTask?.cancel()
         linkTask?.cancel()
+        metaTask?.cancel()
         checkingLinks = false
         scopeTask?.cancel()
         #if os(macOS)
@@ -315,6 +327,8 @@ struct RecentLibrary: Codable, Identifiable {
         #endif
         scopedReset()
         catalog = nil
+        collections = []
+        shelfCounts = [:]
         selection = Selection()
         media = []
         total = 0
@@ -372,7 +386,12 @@ struct RecentLibrary: Codable, Identifiable {
                     }
                     let work = try await offMain { try cat.startupWork() }
                     guard catalog === cat else { return }
-                    if work != .none { startScan(metadataOnly: work == .metadata) } else { checkFolderOnReturn() }
+                    if work != .none {
+                        startScan(metadataOnly: work == .metadata)
+                    } else {
+                        checkFolderOnReturn()
+                        refreshSidebarMeta(in: cat, inspectChanges: true)
+                    }
                 }
             } catch {
                 guard catalog === cat else { return }
@@ -489,6 +508,7 @@ struct RecentLibrary: Codable, Identifiable {
             guard scanToken == token else { return }
             scanning = false
             readingMetadata = false
+            refreshSidebarMeta(in: cat, inspectChanges: false)
             if resumeAfterCancellation, !inBackground {
                 resumeAfterCancellation = false
                 checkConnection(resume: true)
@@ -507,7 +527,62 @@ struct RecentLibrary: Codable, Identifiable {
         }
         scanTask?.cancel()
     }
-    func change(_ shelf: Shelf, folder: String? = nil, reveal id: String? = nil) {
+    func refreshSidebarMeta(in cat: Catalog, inspectChanges: Bool = false) {
+        metaTask?.cancel()
+        metaTask = Task {
+            let initial = try? await offMain(priority: .utility) {
+                (try cat.shelfCounts(), try cat.collections())
+            }
+            guard !Task.isCancelled, catalog === cat else { return }
+            if let (counts, cols) = initial {
+                shelfCounts = counts
+                collections = cols
+            }
+            if inspectChanges && !cat.readOnly && !scanning && !paused {
+                let changed = (try? await offMain(priority: .utility) { try cat.changedFoldersSinceLastScan() }) ?? []
+                guard !Task.isCancelled, catalog === cat else { return }
+                if !changed.isEmpty {
+                    changedOnDisk(folders: changed)
+                    return
+                }
+            }
+            if !cat.source.isCloud {
+                let prepChanged = (try? await offMain(priority: .utility) { try cat.prepareShortcutCollections() }) ?? false
+                guard !Task.isCancelled, catalog === cat else { return }
+                if prepChanged || initial?.1.isEmpty == true {
+                    let cols = (try? await offMain(priority: .utility) { try cat.collections() }) ?? []
+                    guard !Task.isCancelled, catalog === cat else { return }
+                    if collections != cols {
+                        collections = cols
+                        revision += 1
+                    }
+                }
+            }
+        }
+    }
+    func refreshShelfCounts() {
+        guard let cat = catalog else { return }
+        Task {
+            guard let counts = try? await offMain(priority: .utility, { try cat.shelfCounts() }),
+                catalog === cat else { return }
+            shelfCounts = counts
+        }
+    }
+    func refreshFolder(_ folder: String) {
+        guard let cat = catalog, !cat.readOnly else { return }
+        changedOnDisk(folders: [folder])
+    }
+    func toggleIncludeSubfolders() {
+        guard selection.folder?.isEmpty == false else { return }
+        selection.includeSubfolders.toggle()
+        UserDefaults.standard.set(selection.key, forKey: locationKey)
+        offset = 0
+        viewed = nil
+        selectedID = nil
+        reload()
+        persist()
+    }
+    func change(_ shelf: Shelf, folder: String? = nil, album: String? = nil, includeSubfolders: Bool = true, reveal id: String? = nil) {
         if !media.isEmpty { persist(now: true) }
         linkTask?.cancel()
         checkingLinks = false
@@ -517,6 +592,8 @@ struct RecentLibrary: Codable, Identifiable {
         var next = Selection()
         next.shelf = shelf
         next.folder = folder
+        next.album = album
+        next.includeSubfolders = includeSubfolders
         selection = next
         viewed = nil
         selectedID = nil
@@ -802,6 +879,7 @@ struct RecentLibrary: Codable, Identifiable {
                 let count = try await offMain { try cat.mark(before, action); return try cat.undoCount() }
                 guard catalog === cat else { return }
                 undoSteps = count
+                refreshShelfCounts()
             } catch {
                 if catalog === cat {
                     reviewReceipt = nil
@@ -831,8 +909,54 @@ struct RecentLibrary: Codable, Identifiable {
                 undoSteps = count
                 reviewReceipt = nil
                 notice = "已恢复全部标记"
+                refreshShelfCounts()
                 reload()
             } catch { if catalog === cat { self.error = error.localizedDescription } }
+        }
+    }
+    func quickMark(_ item: Asset, _ action: ReviewAction) {
+        guard let cat = catalog, canEdit, !item.missing else { return }
+        if viewed?.id == item.id {
+            mark(action)
+            return
+        }
+        var updated = item
+        switch action {
+        case .favorite: updated.favorite.toggle()
+        case .pending: updated.review = "pending"
+        case .keep: updated.review = "keep"
+        case .restore: updated.review = ""
+        }
+        let leaves =
+            (selection.shelf == .pending && updated.review != "pending")
+            || (selection.shelf == .kept && updated.review != "keep")
+            || (selection.shelf == .favorites && !updated.favorite)
+        if let idx = media.firstIndex(where: { $0.id == item.id }) {
+            if leaves {
+                media.remove(at: idx)
+                total = max(0, total - 1)
+            } else {
+                media[idx] = updated
+            }
+        }
+        let id = item.id
+        let previous = reviewTask
+        pendingEdits += 1
+        reviewTask = Task {
+            await previous?.value
+            defer { if catalog === cat { pendingEdits -= 1 } }
+            do {
+                let steps = try await offMain { try cat.mark(id, action); return try cat.undoCount() }
+                guard catalog === cat else { return }
+                undoSteps = steps
+                refreshShelfCounts()
+                if leaves { reload() }
+            } catch {
+                if catalog === cat {
+                    self.error = error.localizedDescription
+                    reload()
+                }
+            }
         }
     }
 
@@ -845,6 +969,7 @@ struct RecentLibrary: Codable, Identifiable {
                 let (asset, steps) = try await offMain { (try cat.undo().flatMap { try cat.asset(id: $0) }, try cat.undoCount()) }
                 guard catalog === cat else { return }
                 undoSteps = steps
+                refreshShelfCounts()
                 guard let a = asset else { return }
                 let scope = selection
                 let hint = offset
