@@ -22,7 +22,7 @@ Plug an external drive into your Mac, iPhone, or iPad to browse photos and video
 | iPhone or iPad, external drive, iOS or iPadOS 27.2 or later | Connect the drive, choose 打开硬盘或本机文件夹 (Open a Drive or Local Folder), and select the same library folder in Files. | The same index and marks used by the Mac. Read-only volumes support browsing. |
 | iPhone or iPad, iCloud Drive | Choose 打开 iCloud 云盘文件夹 (Open an iCloud Drive Folder). PhotoCarry lists files and requests an original when you open it. | An index on that device |
 
-The app interface is in Simplified Chinese. To try it without connecting a drive, choose 浏览示例 (Browse Samples). On first opening a library, PhotoCarry displays items as it indexes them. Returning to a library reuses the index and thumbnail cache. Open a folder in the Mac sidebar, search by name or path, or narrow the view by capture month. Drag a thumbnail to Finder to copy its original.
+The app interface is in Simplified Chinese. To try it without connecting a drive, choose 浏览示例 (Browse Samples). On first opening a library, PhotoCarry displays items as it indexes them. Returning to a library reuses the index, checks for folders added or updated offline, and prepares the **快捷合集与相簿** (Shortcut Collections & Albums) sidebar section for directory aliases, symlink mirror folders, and Apple albums. Clicking an already-selected folder in the Mac sidebar toggles its expansion; the toolbar adds a toggle between direct files and subfolders, search across paths/albums/mirrors/companions, month filters, and an index refresh button. See [Relationship & Shortcut Design](Docs/关系与快捷方式设计.md) for architecture details. Drag a thumbnail to Finder to copy its original.
 
 The system player can autoplay videos and remember the playback position on each device. Both preferences are under 设置 → 播放 (Settings → Playback). File size appears first, followed by duration and resolution as the video track loads. Image formats such as HEIF and RAW, and video codecs, depend on the decoders available on your device. [Mac video preview](Docs/视频预览.jpg)
 
@@ -48,19 +48,19 @@ For an existing signing setup, the release also provides an [unsigned IPA](https
 
 | Action | Mac | iPhone or iPad |
 | --- | --- | --- |
-| Open an item | Click a thumbnail, or select it with the arrow keys and press Return | Tap a thumbnail |
+| Open an item | Click a thumbnail, or select it with the arrow keys and press Return or Space | Tap a thumbnail |
 | Previous or next | Left/right arrow keys or a two-finger horizontal swipe | Swipe horizontally |
 | Back to the grid | Esc or a two-finger downward swipe | Tap Back |
-| Flag for deletion or keep | D or Delete to flag, K to keep and advance | Turn on 整理 (Review). Swipe up to flag or down to keep, then release when prompted. |
+| Flag for deletion or keep | Press D / Delete to flag or K to keep in either the grid or viewer; right-click menu also works in the grid | Turn on 整理 (Review). Swipe up to flag or down to keep, then release when prompted. |
 | Favorite or undo | F or ⌘Z | Tap the heart or Undo |
-| Inspect the original | I to see details and reveal the file in Finder | Open the info panel to see its path or share the original |
+| Inspect the original | Press I in the grid or viewer to see dimensions, companions, clickable album/shortcut chips, and reveal in Finder | Open the info panel to see its path or share the original |
 | Play or pause a video | Space or the system player controls | System player controls |
 
 On a phone, a slow short drag returns the photo to its starting position. Zoom in and drag to inspect details. After marking, the app shows the filename. Undo takes you back to that item, even after the last item has returned you to the grid. In 整理 → 待删除 (Review → Pending Deletion), swipe up or tap 恢复标记 to remove a flag.
 
 On Mac, open the shortcuts folder from Favorites or Pending Deletion to create relative links under `PhotoCarry 整理/收藏/` and `PhotoCarry 整理/待删除/` on a writable drive. Marks and undo update those links. If the destination name is already in use, PhotoCarry chooses a separate directory. Removing a shortcut leaves the original in its folder.
 
-To act on the originals, open 待删除 → 核对待删除原件 (Pending Deletion → Review Originals). Check the filenames and paired resources for each source folder, then reveal the selection in Finder. Review the Finder selection before pressing **⌘Delete** to move files to the Trash. Subsequent scans show files moved out of the library as missing. [Finder review screen](Docs/待删除核对.jpg)
+To act on the originals, flagging an item from any mirror or shortcut collection always flags its underlying original. Open 待删除 → 核对待删除原件 (Pending Deletion → Review Originals) to inspect filenames, paired resources, and active shortcut references per source folder, then reveal the selection in Finder. Review the Finder selection before pressing **⌘Delete** to move files to the Trash. Deleting only a symlink in Finder keeps the original; deleting the original leaves dangling links in other shortcut directories until removed. Subsequent scans show moved originals in Missing Originals. [Finder review screen](Docs/待删除核对.jpg)
 
 PhotoCarry remembers up to 20 review operations across sessions. Restoring all flags counts as one operation. Finder manages its own undo history. Each folder and shelf remembers its browsing position. To change playback or click-to-flag behavior, use **⌘,** on Mac or 整理 → 设置 (Review → Settings) on iPhone. Double-tap still zooms a photo.
 
