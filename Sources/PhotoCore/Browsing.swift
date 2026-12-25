@@ -37,11 +37,18 @@ public enum Order: String, CaseIterable, Codable, Sendable {
 public struct Selection: Hashable, Sendable {
     public var shelf: Shelf = .all
     public var folder: String?
+    public var album: String?
+    public var includeSubfolders = true
     public var search = ""
     public var month = ""
     public var order: Order = .newest
     public init() {}
-    public var key: String { shelf.rawValue + "|" + (folder ?? "") }
+    public var key: String {
+        var base = shelf.rawValue + "|" + (folder ?? "")
+        if let album, !album.isEmpty { base += "|album:" + album }
+        if folder?.isEmpty == false, !includeSubfolders { base += "|direct" }
+        return base
+    }
 }
 public struct Asset: Identifiable, Codable, Hashable, Sendable {
     public let id, relativePath, folder, name: String
@@ -134,7 +141,7 @@ extension Catalog {
         return true
     }
     private func totalQuery(for s: Selection) -> String? {
-        guard hasMediaTotals, s.folder?.isEmpty != false, s.search.isEmpty, s.month.isEmpty else { return nil }
+        guard hasMediaTotals, s.folder?.isEmpty != false, s.album?.isEmpty != false, s.search.isEmpty, s.month.isEmpty else { return nil }
         let base = "SELECT coalesce(sum(total),0) FROM media_totals WHERE "
         switch s.shelf {
         case .all: return base + "missing=0"
@@ -146,7 +153,7 @@ extension Catalog {
     private var fields: String {
         "a.id,a.path,a.folder,a.name,a.kind,a.size,a.mtime,a.taken,a.lat,a.lon,coalesce(f.favorite,0),coalesce(f.review,''),a.missing"
     }
-    private func predicate(_ s: Selection, monthIndex: Bool = false, links: Bool = false) -> (String, [SQL]) {
+    private func predicate(_ s: Selection, monthIndex: Bool = false, links: Bool = false, linkSearch: Bool = false) -> (String, [SQL]) {
         var terms = ["a.owner IS NULL", "a.kind!='sidecar'", s.shelf == .missing ? "a.missing=1" : "a.missing=0"]
         var args = [SQL]()
         switch s.shelf {
@@ -156,9 +163,25 @@ extension Catalog {
         case .videos: terms.append("a.kind='video'")
         default: break
         }
+        if let album = s.album, !album.isEmpty {
+            terms.append("EXISTS (SELECT 1 FROM memberships m WHERE m.asset=a.id AND m.album=?)")
+            args.append(.text(album))
+        }
         if let folder = s.folder, !folder.isEmpty {
             let range: [SQL] = [.text(folder + "/"), .text(folder + "0")]
-            if links {
+            if !s.includeSubfolders {
+                if links {
+                    terms.append("""
+                        a.id IN (SELECT id FROM assets WHERE folder=? UNION
+                            SELECT coalesce(b.owner,b.id) FROM folder_links l JOIN assets b ON b.path=l.target AND b.missing=0
+                            WHERE l.folder=?)
+                        """)
+                    args += [.text(folder), .text(folder)]
+                } else {
+                    terms.append("a.folder=?")
+                    args.append(.text(folder))
+                }
+            } else if links {
                 terms.append("""
                     a.id IN (SELECT id FROM assets WHERE path>=? AND path<? UNION
                         SELECT coalesce(b.owner,b.id) FROM folder_links l JOIN assets b ON b.path=l.target AND b.missing=0
@@ -171,8 +194,19 @@ extension Catalog {
             }
         }
         if !s.search.isEmpty {
-            terms.append("instr(lower(a.path),lower(?))>0")
-            args.append(.text(s.search))
+            if linkSearch {
+                terms.append("""
+                    (instr(lower(a.path),lower(?))>0
+                    OR EXISTS (SELECT 1 FROM memberships m WHERE m.asset=a.id AND instr(lower(m.album),lower(?))>0)
+                    OR EXISTS (SELECT 1 FROM folder_links l WHERE l.target=a.path AND instr(lower(l.folder),lower(?))>0)
+                    OR EXISTS (SELECT 1 FROM assets p WHERE p.owner=a.id AND p.missing=0 AND instr(lower(p.name),lower(?))>0)
+                    OR EXISTS (SELECT 1 FROM export_jobs e WHERE e.path=a.path AND instr(lower(e.originalName),lower(?))>0))
+                    """)
+                args += [.text(s.search), .text(s.search), .text(s.search), .text(s.search), .text(s.search)]
+            } else {
+                terms.append("instr(lower(a.path),lower(?))>0")
+                args.append(.text(s.search))
+            }
         }
         if !s.month.isEmpty {
             terms.append("a.month=?")
@@ -185,8 +219,8 @@ extension Catalog {
             source = " FROM assets a LEFT JOIN flags f ON f.id=a.id"
         } else {
             let index: String
-            if s.folder?.isEmpty == false {
-                index = "asset_path"
+            if s.folder?.isEmpty == false && s.album == nil {
+                index = s.includeSubfolders ? "asset_path" : "asset_folder_timeline"
             } else if s.shelf == .missing {
                 index = "asset_missing"
             } else if monthIndex || !s.month.isEmpty {
@@ -244,16 +278,20 @@ extension Catalog {
         return try materialize(query, args)
     }
     private func plainFolder(_ s: Selection) -> String? {
-        guard s.shelf == .all, s.search.isEmpty, s.month.isEmpty, let folder = s.folder, !folder.isEmpty else {
-            return nil
-        }
+        guard s.shelf == .all, s.album?.isEmpty != false, s.includeSubfolders, s.search.isEmpty, s.month.isEmpty,
+            let folder = s.folder, !folder.isEmpty
+        else { return nil }
         return folder
     }
+    private func queryConnection(links: Bool, search: String, fallback: Database) -> Database {
+        ((links || !search.isEmpty) && readOnly && !transient) ? linkDB : fallback
+    }
+
     public func page(_ s: Selection = Selection(), offset: Int = 0, limit: Int = 120) throws -> [Asset] {
         let offset = max(0, offset)
         let limit = min(max(0, limit), 1000)
         let links = try hasFolderLinks(s.folder)
-        let connection = links && readOnly ? linkDB : reader
+        let connection = queryConnection(links: links, search: s.search, fallback: reader)
         return try connection.cachedPage(s, offset: offset, limit: limit) {
             try fetchPage(s, offset: offset, limit: limit, links: links, connection: connection)
         }
@@ -262,7 +300,7 @@ extension Catalog {
         if let folder = plainFolder(s), s.order != .name {
             return try folderPage(folder, order: s.order, offset: offset, limit: limit, links: links, connection: connection)
         }
-        let (from, args) = predicate(s, links: links)
+        let (from, args) = predicate(s, links: links, linkSearch: !s.search.isEmpty)
         let ordering: String, reverseOrder: String
         switch s.order {
         case .newest: (ordering, reverseOrder) = ("a.taken DESC,a.path", "a.taken,a.path DESC")
@@ -294,7 +332,7 @@ extension Catalog {
     public func count(_ s: Selection = Selection()) throws -> Int {
         if let sql = totalQuery(for: s) { return Int(try statistics.run(sql)[0][0].integer) }
         let links = try hasFolderLinks(s.folder)
-        let connection = links && readOnly ? linkDB : statistics
+        let connection = queryConnection(links: links, search: s.search, fallback: statistics)
         return try connection.cachedCount(s) { try fetchCount(s, links: links, connection: connection) }
     }
     private func directCount(in folder: String) throws -> Int {
@@ -322,7 +360,7 @@ extension Catalog {
             let extra = externalLinks(folder)
             return direct + Int(try connection.run("SELECT count(*)" + extra.from, extra.args)[0][0].integer)
         }
-        let (from, args) = predicate(s, monthIndex: s.shelf == .all && s.folder == nil, links: links)
+        let (from, args) = predicate(s, monthIndex: s.shelf == .all && s.folder == nil && s.album == nil, links: links, linkSearch: !s.search.isEmpty)
         let counted =
             [Shelf.all, .videos, .missing].contains(s.shelf)
             ? from.replacingOccurrences(of: " LEFT JOIN flags f ON f.id=a.id", with: "") : from
@@ -355,7 +393,7 @@ extension Catalog {
     public func months(_ selection: Selection) throws -> [String] {
         var s = selection
         s.month = ""
-        if s.shelf == .all, s.folder?.isEmpty != false, s.search.isEmpty {
+        if s.shelf == .all, s.folder?.isEmpty != false, s.album?.isEmpty != false, s.search.isEmpty {
             // Seek once per distinct month using the partial index, including undated rows.
             let visible = "FROM assets INDEXED BY asset_month WHERE owner IS NULL AND kind!='sidecar' AND missing=0"
             return try statistics.run("""
@@ -370,8 +408,8 @@ extension Catalog {
                 """).map { $0[0].string }
         }
         let links = try hasFolderLinks(s.folder)
-        let connection = links && readOnly ? linkDB : statistics
-        let (origin, args) = predicate(s, monthIndex: true, links: links)
+        let connection = queryConnection(links: links, search: s.search, fallback: statistics)
+        let (origin, args) = predicate(s, monthIndex: true, links: links, linkSearch: !s.search.isEmpty)
         let from = origin.replacingOccurrences(of: " LEFT JOIN flags f ON f.id=a.id", with: "")
         return try connection.run("SELECT DISTINCT a.month AS month" + from + " ORDER BY month DESC", args).map {
             $0[0].string
@@ -490,6 +528,39 @@ extension Catalog {
         if names.isEmpty { names.insert(asset.folder) }
         return names.sorted()
     }
+    public func shelfCounts() throws -> [Shelf: Int] {
+        var result = [Shelf: Int]()
+        for shelf in [Shelf.all, .videos, .missing] {
+            var s = Selection()
+            s.shelf = shelf
+            if let sql = totalQuery(for: s) {
+                result[shelf] = Int(try statistics.run(sql).first?.first?.integer ?? 0)
+            } else {
+                result[shelf] = try count(s)
+            }
+        }
+        let fav =
+            try statistics.run(
+                """
+                SELECT count(*) FROM flags f JOIN assets a ON a.id=f.id
+                WHERE a.owner IS NULL AND a.kind!='sidecar' AND a.missing=0 AND f.favorite=1
+                """
+            ).first?.first?.integer ?? 0
+        let rows = try statistics.run(
+            """
+            SELECT f.review,count(*) FROM flags f JOIN assets a ON a.id=f.id
+            WHERE a.owner IS NULL AND a.kind!='sidecar' AND a.missing=0 AND f.review IN ('pending','keep')
+            GROUP BY f.review
+            """)
+        result[.favorites] = Int(fav)
+        result[.pending] = 0
+        result[.kept] = 0
+        for r in rows {
+            if r[0].string == "pending" { result[.pending] = Int(r[1].integer) }
+            else if r[0].string == "keep" { result[.kept] = Int(r[1].integer) }
+        }
+        return result
+    }
 }
 
 extension Catalog {
@@ -500,8 +571,8 @@ extension Catalog {
         }
         guard let a = try asset(id: id) else { return nil }
         let links = try hasFolderLinks(selection.folder)
-        let connection = links && readOnly ? linkDB : reader
-        let (from, args) = predicate(selection, links: links)
+        let connection = queryConnection(links: links, search: selection.search, fallback: reader)
+        let (from, args) = predicate(selection, links: links, linkSearch: !selection.search.isEmpty)
         guard try !connection.run("SELECT 1" + from + " AND a.id=?", args + [.text(id)]).isEmpty else { return nil }
         let condition: String
         let values: [SQL]

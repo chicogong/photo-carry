@@ -209,6 +209,69 @@ extension Catalog {
         return try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?
             .timeIntervalSince1970 != stored[0].double
     }
+
+    /// Detect directories added or modified externally since the last scan without walking unchanged files.
+    public func changedFoldersSinceLastScan(limit: Int = 1024) throws -> [String] {
+        guard !source.isCloud,
+            try !reader.run("SELECT 1 FROM sqlite_master WHERE name='folder_stamp'").isEmpty
+        else { return [] }
+        let rows = try reader.run("SELECT path,stamp FROM folder_stamp ORDER BY path")
+        let unstamped = try reader.run(
+            "SELECT f.path FROM folders f LEFT JOIN folder_stamp s ON s.path=f.path WHERE s.path IS NULL ORDER BY f.path"
+        ).map { $0[0].string }
+        guard !rows.isEmpty || !unstamped.isEmpty else { return [] }
+        var baseline = rows.reduce(0.0) { max($0, $1[1].double) }
+        if baseline == 0, let marker = try? Disk.node(management.appendingPathComponent("library.json")) {
+            baseline = Double(marker.st_mtimespec.tv_sec) + Double(marker.st_mtimespec.tv_nsec) / 1e9
+        }
+        var changed = [String]()
+        var seen = Set<String>()
+        func add(_ folder: String) {
+            if seen.insert(folder).inserted { changed.append(folder) }
+        }
+        let topDirs = Set(
+            try reader.run("SELECT path FROM folders WHERE parent=''").map { $0[0].string })
+        if let rootEntries = try? Disk.fm.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: .skipsHiddenFiles)
+        {
+            for entry in rootEntries {
+                try Task.checkCancellation()
+                let name = entry.lastPathComponent
+                if name.hasPrefix(".") || Disk.isPackage(name) || Self.isReviewDirectory(entry, libraryID: info.libraryId) {
+                    continue
+                }
+                if let vals = try? entry.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                    vals.isSymbolicLink != true, vals.isDirectory == true, !topDirs.contains(name)
+                {
+                    add("")
+                    break
+                }
+            }
+        }
+        func checkDirectory(_ path: String, changedIf predicate: (Double) -> Bool) throws {
+            try Task.checkCancellation()
+            if let url = try? Disk.child(root, path),
+                let live = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?
+                    .timeIntervalSince1970
+            {
+                if predicate(live) { add(path) }
+            } else {
+                let parent = (path as NSString).deletingLastPathComponent
+                add(parent == "." ? "" : parent)
+            }
+        }
+        for row in rows {
+            try checkDirectory(row[0].string) { $0 != row[1].double }
+            if changed.count >= limit { return changed }
+        }
+        if baseline > 0 {
+            for path in unstamped {
+                try checkDirectory(path) { $0 > baseline }
+                if changed.count >= limit { break }
+            }
+        }
+        return changed
+    }
     public func prioritize(folder: String) throws {
         guard !readOnly || transient, !folder.isEmpty else { return }
         guard let job = try reader.run("SELECT scope FROM scan_job LIMIT 1").first else { return }

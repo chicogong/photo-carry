@@ -236,3 +236,111 @@ import Testing
         }
     }
 }
+
+@Test func relationsSearchDirectFolderAndAliases() throws {
+    let f = try Fixture()
+    defer { f.remove() }
+    let target = try f.put("Originals/Sub/hidden_name.png", Fixture.jpeg)
+    _ = try f.put("Originals/top.jpg")
+    _ = try f.put("ArchiveA/2026/a.jpg")
+    _ = try f.put("ArchiveB/2026/b.jpg")
+    let mirror = f.url.appendingPathComponent("Mirror/年度精选")
+    try FileManager.default.createDirectory(at: mirror, withIntermediateDirectories: true)
+    try FileManager.default.createSymbolicLink(
+        atPath: mirror.appendingPathComponent("ref.png").path,
+        withDestinationPath: "../../Originals/Sub/hidden_name.png")
+    let dupLink1 = f.url.appendingPathComponent("LinksA/2026")
+    let dupLink2 = f.url.appendingPathComponent("LinksB/2026")
+    try FileManager.default.createDirectory(at: dupLink1, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: dupLink2, withIntermediateDirectories: true)
+    try FileManager.default.createSymbolicLink(
+        atPath: dupLink1.appendingPathComponent("a.jpg").path,
+        withDestinationPath: "../../ArchiveA/2026/a.jpg")
+    try FileManager.default.createSymbolicLink(
+        atPath: dupLink2.appendingPathComponent("b.jpg").path,
+        withDestinationPath: "../../ArchiveB/2026/b.jpg")
+    try FileManager.default.createSymbolicLink(
+        atPath: f.url.appendingPathComponent("ShortcutToOriginals").path,
+        withDestinationPath: "Originals")
+    try FileManager.default.createSymbolicLink(
+        atPath: f.url.appendingPathComponent("UnsafeExternal").path,
+        withDestinationPath: "/System/Library")
+
+    let cat = try Catalog(root: f.url)
+    try cat.scan()
+    #expect(try cat.count() == 4)
+    try cat.prepareShortcutCollections()
+    let aliases = try cat.directoryAliases()
+    #expect(aliases.count == 1 && aliases[0].alias == "ShortcutToOriginals" && aliases[0].target == "Originals")
+
+    let subAsset = try #require(try cat.page().first { $0.name == "hidden_name.png" })
+    try cat.db.run("INSERT OR IGNORE INTO albums VALUES(?)", [.text("2026旅行/精选")])
+    try cat.db.run("INSERT OR IGNORE INTO memberships VALUES(?,?)", [.text("2026旅行/精选"), .text(subAsset.id)])
+
+    var albumScope = Selection()
+    albumScope.album = "2026旅行/精选"
+    #expect(try cat.count(albumScope) == 1 && cat.page(albumScope).first?.id == subAsset.id)
+
+    var searchAlbum = Selection()
+    searchAlbum.search = "2026旅行"
+    #expect(try cat.count(searchAlbum) == 1 && cat.page(searchAlbum).first?.id == subAsset.id)
+
+    var searchMirror = Selection()
+    searchMirror.search = "年度精选"
+    #expect(try cat.count(searchMirror) == 1 && cat.page(searchMirror).first?.id == subAsset.id)
+
+    var direct = Selection()
+    direct.folder = "Originals"
+    direct.includeSubfolders = false
+    #expect(try cat.count(direct) == 1 && cat.page(direct).first?.name == "top.jpg")
+
+    let cols = try cat.collections()
+    #expect(cols.contains { $0.kind == .directoryAlias && $0.targetPath == "Originals" && $0.title == "ShortcutToOriginals" })
+    #expect(cols.contains { $0.kind == .mirrorFolder && $0.targetPath == "Mirror/年度精选" })
+    #expect(cols.contains { $0.kind == .mirrorFolder && $0.targetPath == "LinksA/2026" && $0.title == "LinksA / 2026" })
+    #expect(cols.contains { $0.kind == .mirrorFolder && $0.targetPath == "LinksB/2026" && $0.title == "LinksB / 2026" })
+    #expect(cols.contains { $0.kind == .album && $0.targetPath == "2026旅行/精选" })
+
+    let rel = try cat.relations(for: subAsset)
+    #expect(rel.albums == ["2026旅行/精选"])
+    #expect(rel.shortcutFolders == ["Mirror/年度精选"])
+    #expect((try cat.referencingMap(for: [subAsset.relativePath]))[subAsset.relativePath] == ["Mirror/年度精选"])
+    #expect(try Data(contentsOf: target) == Fixture.jpeg)
+}
+
+@Test func changedFoldersSinceLastScanDetectsOfflineNestedChanges() throws {
+    let f = try Fixture()
+    defer { f.remove() }
+    _ = try f.put("A/Inner/one.jpg")
+    let cat = try Catalog(root: f.url)
+    try cat.scan()
+    #expect(try cat.changedFoldersSinceLastScan().isEmpty)
+
+    _ = try f.put("A/Inner/two.jpg")
+    try FileManager.default.setAttributes(
+        [.modificationDate: Date().addingTimeInterval(5)],
+        ofItemAtPath: f.url.appendingPathComponent("A/Inner").path)
+    let changed = try cat.changedFoldersSinceLastScan()
+    #expect(changed.contains("A/Inner"))
+
+    try cat.scan(folders: changed, changedOnly: true)
+    #expect(try cat.count() == 2)
+    #expect(try cat.changedFoldersSinceLastScan().isEmpty)
+
+    _ = try f.put("NewTop/new.jpg")
+    let withNewRoot = try cat.changedFoldersSinceLastScan()
+    #expect(withNewRoot.contains(""))
+    try cat.scan(folders: withNewRoot, changedOnly: true)
+    #expect(try cat.count() == 3)
+
+    // Upgraded legacy catalogs can have folders without folder_stamp rows.
+    try cat.db.run("DELETE FROM folder_stamp WHERE path='A/Inner'")
+    _ = try f.put("A/Inner/three.jpg")
+    try FileManager.default.setAttributes(
+        [.modificationDate: Date().addingTimeInterval(10)],
+        ofItemAtPath: f.url.appendingPathComponent("A/Inner").path)
+    let legacyChanged = try cat.changedFoldersSinceLastScan()
+    #expect(legacyChanged.contains("A/Inner"))
+    try cat.scan(folders: legacyChanged, changedOnly: true)
+    #expect(try cat.count() == 4)
+}
