@@ -6,6 +6,7 @@ import PhotoCore
 
 struct PendingReview: View {
     let catalog: Catalog
+    var onChanged: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @ViewState private var groups: [(folder: String, files: [PendingOriginal])]?
     @ViewState private var shortcutRefs = [String: [String]]()
@@ -13,6 +14,7 @@ struct PendingReview: View {
     @ViewState private var checkingBroken = false
     @ViewState private var confirmTrashBroken = false
     @ViewState private var problem: String?
+    @ViewState private var infoNotice: String?
     @ViewState private var checking: String?
     @ViewState private var revision = 0
 
@@ -27,6 +29,7 @@ struct PendingReview: View {
                     .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
             if let problem { Text(problem).font(.callout).foregroundStyle(.red).textSelection(.enabled) }
+            if let infoNotice { Text(infoNotice).font(.callout).foregroundStyle(.secondary) }
             if let brokenLinks {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
@@ -119,6 +122,7 @@ struct PendingReview: View {
     private func scanBrokenShortcuts() {
         checkingBroken = true
         problem = nil
+        infoNotice = nil
         Task {
             defer { checkingBroken = false }
             do {
@@ -131,11 +135,17 @@ struct PendingReview: View {
         guard let list = brokenLinks, !list.isEmpty else { return }
         checkingBroken = true
         problem = nil
+        infoNotice = nil
         Task {
             defer { checkingBroken = false }
             do {
-                _ = try await offMain { try catalog.trashBrokenShortcuts(list) }
-                brokenLinks = []
+                let (trashed, remaining) = try await offMain {
+                    let count = try catalog.trashBrokenShortcuts(list)
+                    return (count, try catalog.brokenShortcuts())
+                }
+                brokenLinks = remaining
+                infoNotice = "已将 \(trashed.formatted()) 条失效快捷链接移入系统废纸篓"
+                onChanged?()
             } catch { problem = error.localizedDescription }
         }
     }

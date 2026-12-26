@@ -54,12 +54,12 @@
         }
         override func mouseDown(with event: NSEvent) {
             interaction &+= 1
+            window?.makeFirstResponder(self)
             let point = convert(event.locationInWindow, from: nil)
             guard let index = cell(at: point) else {
                 super.mouseDown(with: event)
                 return
             }
-            window?.makeFirstResponder(self)
             let modifiers = event.modifierFlags.intersection([.command, .shift])
             if !modifiers.isEmpty {
                 pressed = nil
@@ -152,7 +152,12 @@
         }
         @objc private func menuKeep(_ sender: NSMenuItem) { if let list = sender.representedObject as? [IndexPath] { markItems?(list, .keep) } }
         @objc private func menuReveal(_ sender: NSMenuItem) { if let i = sender.representedObject as? IndexPath { revealItem?(i) } }
+        var onSelectAll: (() -> Void)?
         override func magnify(with event: NSEvent) { zoom?(event.magnification) }
+        override func selectAll(_ sender: Any?) {
+            super.selectAll(sender)
+            onSelectAll?()
+        }
     }
 
     private final class TileCanvas: NSView {
@@ -260,6 +265,10 @@
                 model.density = min(250, max(76, model.density * (1 + scale)))
                 model.persist()
             }
+            grid.onSelectAll = { [weak c] in
+                guard let c else { return }
+                c.syncMultiSelection(c.grid, added: [])
+            }
             let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: max(1, width), height: 400))
             scroll.drawsBackground = false
             scroll.hasVerticalScroller = true
@@ -366,8 +375,21 @@
                 return tile
             }
             func collectionView(_ cv: NSCollectionView, didSelectItemsAt paths: Set<IndexPath>) {
-                guard !updating, let i = paths.sorted().first?.item, rows.indices.contains(i) else { return }
-                model.selectedID = rows[i].id
+                guard !updating else { return }
+                syncMultiSelection(cv, added: paths)
+            }
+            func collectionView(_ cv: NSCollectionView, didDeselectItemsAt paths: Set<IndexPath>) {
+                guard !updating else { return }
+                syncMultiSelection(cv, added: [])
+            }
+            func syncMultiSelection(_ cv: NSCollectionView, added: Set<IndexPath>) {
+                let valid = cv.selectionIndexPaths.filter { rows.indices.contains($0.item) }
+                model.multiSelectedCount = valid.count
+                if let pick = added.sorted().first(where: { rows.indices.contains($0.item) }) ?? valid.sorted().first {
+                    model.selectedID = rows[pick.item].id
+                } else {
+                    model.selectedID = nil
+                }
                 model.persist()
             }
             @objc func scrolled() {

@@ -24,7 +24,7 @@
                 revealItem.target = self
                 revealItem.representedObject = path
             }
-            if openWindowDirectory != nil {
+            if openWindowDirectory != nil, col != nil || node.path != nil || node.collectionFolder != nil {
                 let winItem = menu.addItem(withTitle: "在新窗口中对比打开", action: #selector(openInWindow(_:)), keyEquivalent: "")
                 winItem.target = self
                 winItem.representedObject = node
@@ -205,6 +205,7 @@
                 else if let path { self.idKey = "dir:" + path }
                 else { self.idKey = "more:" + (parent?.path ?? "") }
             }
+            override var hash: Int { idKey.hash }
             override func isEqual(_ object: Any?) -> Bool {
                 guard let other = object as? Node else { return false }
                 return other.idKey == idKey && other.title == title && other.expandable == expandable
@@ -234,9 +235,13 @@
             }
             private static func displayMirrorSegments(for targetPath: String) -> [String] {
                 let parts = targetPath.split(separator: "/").map(String.init)
-                let markers = ["镜像", "快照", "快捷", "聚合", "合集", "shortcut", "mirror", "00_"]
+                let markers = ["镜像", "快照", "快捷", "聚合", "合集", "专题相册", "shortcut", "mirror", "00_"]
                 if let idx = parts.firstIndex(where: { seg in markers.contains { seg.localizedCaseInsensitiveContains($0) } }) {
                     return Array(parts.dropFirst(idx))
+                }
+                if parts.count > 2, ["01_照片视频", "01_照片", "02_视频"].contains(parts[0]) {
+                    if ["01_照片", "02_视频"].contains(parts[1]), parts.count > 3 { return Array(parts.dropFirst(2)) }
+                    return Array(parts.dropFirst(1))
                 }
                 return parts
             }
@@ -255,12 +260,33 @@
                     }
                     return node
                 }
+                let aliases = items.filter { $0.kind == .directoryAlias }.sorted { $0.targetPath.count > $1.targetPath.count }
+                var aliasNodes = [String: Node]()
                 for col in items where col.kind == .directoryAlias {
                     let n = Node(col.title, collection: col, parent: collectionsGroup, idSuffix: "col:" + col.id)
                     n.aggregatedCount = col.count
+                    aliasNodes[col.targetPath] = n
                     topNodes.append(n)
                 }
                 for col in items where col.kind == .mirrorFolder {
+                    if let matchedAlias = aliases.first(where: { col.targetPath == $0.targetPath || col.targetPath.hasPrefix($0.targetPath + "/") }),
+                       let rootAliasNode = aliasNodes[matchedAlias.targetPath]
+                    {
+                        if col.targetPath == matchedAlias.targetPath { continue }
+                        let rel = col.targetPath.dropFirst(matchedAlias.targetPath.count + 1).split(separator: "/").map(String.init)
+                        var parent: Node = rootAliasNode
+                        for (i, seg) in rel.enumerated() {
+                            let actualPrefix = matchedAlias.targetPath + "/" + rel.prefix(i + 1).joined(separator: "/")
+                            let key = "coltree:" + actualPrefix
+                            let node = ensureBranch(key: key, title: seg, folder: actualPrefix, album: nil, parent: parent)
+                            if i == rel.count - 1 {
+                                node.collection = col
+                                node.aggregatedCount = col.count
+                            }
+                            parent = node
+                        }
+                        continue
+                    }
                     let rawParts = col.targetPath.split(separator: "/").map(String.init)
                     let shown = Self.displayMirrorSegments(for: col.targetPath)
                     let trimmedCount = rawParts.count - shown.count
@@ -282,7 +308,7 @@
                     for (i, seg) in parts.enumerated() {
                         let prefix = parts.prefix(i + 1).joined(separator: "/")
                         let key = "colalb:" + prefix
-                        let node = ensureBranch(key: key, title: seg, folder: nil, album: prefix, parent: parent)
+                        let node = ensureBranch(key: key, title: seg, folder: nil, album: i == parts.count - 1 ? prefix : nil, parent: parent)
                         if i == parts.count - 1 {
                             node.collection = col
                             node.aggregatedCount = col.count
@@ -293,7 +319,11 @@
                 func rollUp(_ node: Node) -> Int {
                     guard let children = node.children, !children.isEmpty else { return node.aggregatedCount }
                     let sum = children.reduce(0) { $0 + rollUp($1) }
-                    if node.aggregatedCount == 0 { node.aggregatedCount = sum }
+                    if node.collection?.kind != .directoryAlias {
+                        node.aggregatedCount += sum
+                    } else if node.aggregatedCount == 0 {
+                        node.aggregatedCount = sum
+                    }
                     return node.aggregatedCount
                 }
                 for n in topNodes { _ = rollUp(n) }
@@ -505,6 +535,14 @@
             }
             func activate(_ node: Node, toggleIfCurrent: Bool) {
                 guard !node.isGroupHeader else { return }
+                if node.shelf == nil && node.collection == nil && node.collectionFolder == nil
+                    && node.collectionAlbum == nil && node.path == nil
+                {
+                    if node.expandable {
+                        if table.isItemExpanded(node) { table.collapseItem(node) } else { table.expandItem(node) }
+                    }
+                    return
+                }
                 let alreadyMatches = matches(node, model.selection) && model.viewed == nil
                 if !alreadyMatches {
                     if let col = node.collection {

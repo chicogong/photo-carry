@@ -353,11 +353,14 @@ import Testing
     let goneURL = try f.put("Media/gone.jpg", Fixture.jpeg)
     let debugURL = try f.put("Ledger/debug.png", Fixture.jpeg)
     let mirror = f.url.appendingPathComponent("Mirror")
-    try FileManager.default.createDirectory(at: mirror, withIntermediateDirectories: true)
+    let subMirror = mirror.appendingPathComponent("Sub")
+    try FileManager.default.createDirectory(at: subMirror, withIntermediateDirectories: true)
     let validLink = mirror.appendingPathComponent("big.jpg")
     let brokenLink = mirror.appendingPathComponent("gone.jpg")
+    let nestedLink = subMirror.appendingPathComponent("small.jpg")
     try FileManager.default.createSymbolicLink(atPath: validLink.path, withDestinationPath: "../Media/big.jpg")
     try FileManager.default.createSymbolicLink(atPath: brokenLink.path, withDestinationPath: "../Media/gone.jpg")
+    try FileManager.default.createSymbolicLink(atPath: nestedLink.path, withDestinationPath: "../../Media/small.jpg")
 
     let cat = try Catalog(root: f.url)
     try cat.scan()
@@ -381,9 +384,11 @@ import Testing
         #expect(try cat.asset(id: small.id)?.review == "")
     }
 
-    // 3. Folder counts propagate upward cleanly
+    // 3. Folder counts propagate upward cleanly for both physical folders and pure-shortcut parent containers
     let fCounts = try cat.folderCounts()
     #expect((fCounts["Media"] ?? 0) == 3)
+    #expect((fCounts["Mirror/Sub"] ?? 0) == 1)
+    #expect((fCounts["Mirror"] ?? 0) == 3)
 
     // 4. Ignore folder removes SQLite index rows only without deleting disk file
     try cat.ignoreFolder("Ledger")

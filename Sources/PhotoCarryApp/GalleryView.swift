@@ -47,7 +47,7 @@ struct GalleryView: View {
                     PhoneGrid(model: model).id(model.selection.key + "-\(model.offset)")
                 }
             #endif
-            if model.scanning || model.paused || !model.notice.isEmpty || model.total > model.pageSize || model.catalog?.readOnly == true || model.lastExport != nil || gridReceipt != nil {
+            if model.scanning || model.paused || !model.notice.isEmpty || model.total > model.pageSize || model.catalog?.readOnly == true || model.lastExport != nil || gridReceipt != nil || model.multiSelectedCount >= 2 {
             HStack(spacing: 7) {
                 if model.scanning {
                     ProgressView().controlSize(.mini)
@@ -62,7 +62,12 @@ struct GalleryView: View {
                         if model.canUndo { Button("撤销") { model.undo() }.buttonStyle(.borderless).phoneTapTarget() }
                     } else { statusText }
                     #else
-                    statusText
+                    if model.multiSelectedCount >= 2 {
+                        Text("已选中 \(model.multiSelectedCount.formatted()) 项（D 待删除 · F 收藏 · K 保留）")
+                            .lineLimit(1).foregroundStyle(.primary)
+                    } else {
+                        statusText
+                    }
                     #endif
                     if model.paused { Button("继续") { model.startScan() }.buttonStyle(.borderless) }
                 }
@@ -149,7 +154,11 @@ struct GalleryView: View {
         }
         #if os(macOS)
         .sheet(isPresented: $reviewOriginals) {
-            if let cat = model.catalog { PendingReview(catalog: cat) }
+            if let cat = model.catalog {
+                PendingReview(catalog: cat) {
+                    model.refreshSidebarMeta(in: cat, inspectChanges: false)
+                }
+            }
         }
         .sheet(isPresented: $missingCleanup) {
             MissingCleanupSheet(model: model)
@@ -245,6 +254,11 @@ struct GalleryView: View {
                 model.writeAction("已保存 ", afterScan: true) { try $0.exportManifest(pendingOnly: true) }
             }.disabled(!model.canEdit)
             Divider()
+        } else if model.catalog?.source.isCloud != true {
+            #if os(macOS)
+            Button("检查失效快捷链接…") { reviewOriginals = true }
+            Divider()
+            #endif
         }
         Picker(
             "排序",
@@ -412,6 +426,7 @@ private struct MissingCleanupSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ViewState private var groups: [(folder: String, count: Int, bytes: Int64)]?
     @ViewState private var confirmAll = false
+    @ViewState private var purging = false
     @ViewState private var revision = 0
 
     var body: some View {
@@ -432,9 +447,13 @@ private struct MissingCleanupSheet: View {
                             }
                             Spacer()
                             Button("清理此目录") {
-                                model.purgeMissingEntries(in: g.folder)
-                                revision += 1
-                            }.disabled(!model.canEdit)
+                                Task {
+                                    purging = true
+                                    _ = await model.purgeMissingEntries(in: g.folder)
+                                    revision += 1
+                                    purging = false
+                                }
+                            }.disabled(!model.canEdit || purging)
                         }
                     }
                 }.listStyle(.inset)
@@ -443,7 +462,7 @@ private struct MissingCleanupSheet: View {
             }
             HStack {
                 if let groups, !groups.isEmpty {
-                    Button("清理全部缺失记录…", role: .destructive) { confirmAll = true }.disabled(!model.canEdit)
+                    Button("清理全部缺失记录…", role: .destructive) { confirmAll = true }.disabled(!model.canEdit || purging)
                 }
                 Spacer()
                 Button("完成") { dismiss() }.keyboardShortcut(.defaultAction)
@@ -453,8 +472,12 @@ private struct MissingCleanupSheet: View {
         .frame(minWidth: 500, idealWidth: 600, minHeight: 360, idealHeight: 460)
         .confirmationDialog("确认清理全部缺失原件的索引记录？", isPresented: $confirmAll) {
             Button("仅从索引移除", role: .destructive) {
-                model.purgeMissingEntries(in: nil)
-                revision += 1
+                Task {
+                    purging = true
+                    _ = await model.purgeMissingEntries(in: nil)
+                    revision += 1
+                    purging = false
+                }
             }
         } message: {
             Text("仅删除「原件缺失」记录，如果未来文件恢复到原目录，刷新索引即可重新扫描回来。")

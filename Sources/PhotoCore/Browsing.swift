@@ -518,21 +518,35 @@ extension Catalog {
 
     /// Return aggregated live item counts (including descendants and pure shortcut folders) per directory path.
     public func folderCounts() throws -> [String: Int] {
-        var totals = [String: Int]()
+        var realTotals = [String: Int]()
         for r in try statistics.run(
             "SELECT folder,count(*) FROM assets WHERE owner IS NULL AND kind!='sidecar' AND missing=0 GROUP BY folder"
         ) {
-            totals[r[0].string, default: 0] += Int(r[1].integer)
+            realTotals[r[0].string, default: 0] += Int(r[1].integer)
         }
         let parents = try reader.run("SELECT path,parent FROM folders").map { ($0[0].string, $0[1].string) }
-        for (path, parent) in parents.sorted(by: { $0.0.count > $1.0.count }) where !parent.isEmpty {
-            totals[parent, default: 0] += totals[path] ?? 0
+        let bottomUp = parents.sorted(by: { $0.0.count > $1.0.count })
+        for (path, parent) in bottomUp where !parent.isEmpty {
+            realTotals[parent, default: 0] += realTotals[path] ?? 0
         }
-        for r in try linkDB.run("SELECT folder,count(*) FROM folder_links WHERE folder NOT LIKE 'PhotoCarry 整理%' GROUP BY folder") {
-            let folder = r[0].string
-            if (totals[folder] ?? 0) == 0 { totals[folder] = Int(r[1].integer) }
+        var linkTotals = [String: Int]()
+        let linkSource: Database
+        if !readOnly, !transient, (try? statistics.run("SELECT 1 FROM sqlite_master WHERE name='folder_links'").isEmpty) == false {
+            linkSource = statistics
+        } else {
+            linkSource = linkDB
         }
-        return totals
+        for r in try linkSource.run("SELECT folder,count(*) FROM folder_links WHERE folder NOT LIKE 'PhotoCarry 整理%' GROUP BY folder") {
+            linkTotals[r[0].string, default: 0] += Int(r[1].integer)
+        }
+        for (path, parent) in bottomUp where !parent.isEmpty {
+            linkTotals[parent, default: 0] += linkTotals[path] ?? 0
+        }
+        var result = realTotals
+        for (folder, count) in linkTotals where count > 0 && (result[folder] ?? 0) == 0 {
+            result[folder] = count
+        }
+        return result
     }
 
     /// Group missing-original catalog entries by original folder so resolved deletions can be pruned safely.

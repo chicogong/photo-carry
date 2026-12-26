@@ -37,6 +37,7 @@ struct RecentLibrary: Codable, Identifiable {
     @Published var density = 150.0
     @Published var viewed: Asset?
     @Published var selectedID: String?
+    @Published var multiSelectedCount = 0
     @Published var openPicker = false
     private(set) var pickerSource: FolderSource?
     func chooseFolder(_ source: FolderSource? = nil) {
@@ -560,7 +561,7 @@ struct RecentLibrary: Codable, Identifiable {
                     return
                 }
             }
-            if !cat.source.isCloud {
+            if !cat.source.isCloud && !cat.readOnly {
                 let prepChanged = (try? await offMain(priority: .utility) { try cat.prepareShortcutCollections() }) ?? false
                 guard !Task.isCancelled, catalog === cat else { return }
                 if prepChanged || initial?.1.isEmpty == true {
@@ -595,7 +596,13 @@ struct RecentLibrary: Codable, Identifiable {
     }
     func ignoreFolder(_ folder: String) {
         guard let cat = catalog, canEdit else { return }
+        let wasScanning = scanning
+        if wasScanning { pause(remember: false) }
+        let scan = scanTask
+        let review = reviewTask
         Task {
+            await scan?.value
+            await review?.value
             do {
                 try await offMain { try cat.ignoreFolder(folder) }
                 guard catalog === cat else { return }
@@ -607,30 +614,62 @@ struct RecentLibrary: Codable, Identifiable {
                 }
                 refreshSidebarMeta(in: cat, inspectChanges: false)
                 revision += 1
-            } catch { if catalog === cat { self.error = error.localizedDescription } }
+                if wasScanning { checkConnection(resume: true) }
+            } catch {
+                if catalog === cat {
+                    self.error = error.localizedDescription
+                    if wasScanning { checkConnection(resume: true) }
+                }
+            }
         }
     }
     func unignoreFolder(_ folder: String) {
         guard let cat = catalog, canEdit else { return }
+        let wasScanning = scanning
+        if wasScanning { pause(remember: false) }
+        let scan = scanTask
+        let review = reviewTask
         Task {
+            await scan?.value
+            await review?.value
             do {
                 try await offMain { try cat.unignoreFolder(folder) }
                 guard catalog === cat else { return }
                 ignoredFolders.removeAll { $0 == folder }
-                changedOnDisk(folders: [folder])
-            } catch { if catalog === cat { self.error = error.localizedDescription } }
+                notice = "已恢复扫描：\(folder)"
+                if scanning || migrating {
+                    changedOnDisk(folders: [folder])
+                } else {
+                    startScan(folders: [folder], changedOnly: true)
+                }
+            } catch {
+                if catalog === cat {
+                    self.error = error.localizedDescription
+                    if wasScanning { checkConnection(resume: true) }
+                }
+            }
         }
     }
-    func purgeMissingEntries(in folder: String? = nil) {
-        guard let cat = catalog, canEdit else { return }
-        Task {
-            do {
-                let removed = try await offMain { try cat.purgeMissingEntries(in: folder) }
-                guard catalog === cat else { return }
-                notice = "已清理 \(removed.formatted()) 条缺失索引记录"
-                refreshShelfCounts()
-                reload()
-            } catch { if catalog === cat { self.error = error.localizedDescription } }
+    @discardableResult func purgeMissingEntries(in folder: String? = nil) async -> Int {
+        guard let cat = catalog, canEdit else { return 0 }
+        let wasScanning = scanning
+        if wasScanning { pause(remember: false) }
+        await scanTask?.value
+        await reviewTask?.value
+        do {
+            let removed = try await offMain { try cat.purgeMissingEntries(in: folder) }
+            guard catalog === cat else { return removed }
+            notice = "已清理 \(removed.formatted()) 条缺失索引记录"
+            refreshShelfCounts()
+            reload()
+            if wasScanning { checkConnection(resume: true) }
+            return removed
+        } catch {
+            if catalog === cat {
+                self.error = error.localizedDescription
+                if wasScanning { checkConnection(resume: true) }
+            }
+            return 0
         }
     }
     func toggleIncludeSubfolders() {
@@ -658,6 +697,7 @@ struct RecentLibrary: Codable, Identifiable {
         selection = next
         viewed = nil
         selectedID = nil
+        multiSelectedCount = 0
         offset = 0
         media = []
         total = 0
@@ -739,7 +779,10 @@ struct RecentLibrary: Codable, Identifiable {
         reload(delay: true)
     }
     private func display(_ page: [Asset], scope: Selection, offset: Int) {
-        if media != page { media = page }
+        if media != page {
+            media = page
+            multiSelectedCount = 0
+        }
         guard let first = page.first, displayedScope != scope || displayedOffset != offset else { return }
         displayedScope = scope
         displayedOffset = offset
