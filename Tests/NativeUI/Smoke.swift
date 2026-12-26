@@ -467,6 +467,18 @@ private final class TestScrollEvent: NSEvent {
                     return table.isItemExpanded(table.item(atRow: r)) && row("街巷/子目录-62", in: table) != nil
                 }
                 print("SINGLE_CLICK_FOLDER_EXPAND PASS")
+                if let r = row("街巷", in: table) {
+                    let rect = table.rect(ofRow: r).intersection(table.visibleRect)
+                    try click(NSPoint(x: rect.minX + rect.width * 0.62, y: rect.minY + rect.height * 0.5), table: table, window: window)
+                    try await wait("clicking selected expanded folder collapses it") {
+                        !table.isItemExpanded(table.item(atRow: r))
+                    }
+                    try click(NSPoint(x: rect.minX + rect.width * 0.62, y: rect.minY + rect.height * 0.5), table: table, window: window)
+                    try await wait("clicking selected collapsed folder expands it again") {
+                        table.isItemExpanded(table.item(atRow: r)) && row("街巷/子目录-62", in: table) != nil
+                    }
+                    print("CLICK_FOLDER_TOGGLE_COLLAPSE PASS")
+                }
                 try await select("街巷/子目录-62", 0.94, 0.80, table: table, window: window, model: model)
                 let distant = "街巷/子目录-99"
                 model.change(.all, folder: distant)

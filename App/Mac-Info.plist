@@ -10,5 +10,6 @@
 <key>LSMinimumSystemVersion</key><string>27.2</string><key>NSHighResolutionCapable</key><true/>
 <key>NSPhotoLibraryUsageDescription</key><string>按你的选择读取相簿、层级和原始媒体，以便与硬盘互相迁移。</string>
 <key>NSPhotoLibraryAddUsageDescription</key><string>将确认导入的硬盘照片和视频复制到所选相簿。</string>
+<key>NSRemovableVolumesUsageDescription</key><string>按你的选择读取并整理外接移动硬盘中的照片与视频图库。</string>
 <key>LSApplicationCategoryType</key><string>public.app-category.photography</string>
 </dict></plist>

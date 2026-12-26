@@ -7,6 +7,11 @@
 
     private final class PhotoGridView: NSCollectionView {
         var openItem: ((IndexPath) -> Void)?
+        var inspectItem: ((IndexPath) -> Void)?
+        var markItem: ((IndexPath, ReviewAction) -> Void)?
+        var revealItem: ((IndexPath) -> Void)?
+        var itemForIndex: ((IndexPath) -> Asset?)?
+        var canEdit = false
         var zoom: ((CGFloat) -> Void)?
         var sourceForItem: ((IndexPath) -> URL?)?
         var openDirectory: (([URL]) -> Bool)?
@@ -76,15 +81,60 @@
         }
         override func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation { .copy }
         override func keyDown(with event: NSEvent) {
-            if [36, 76].contains(event.keyCode),
-                let index = selectionIndexPaths.first
-                    ?? (numberOfItems(inSection: 0) > 0 ? IndexPath(item: 0, section: 0) : nil)
-            {
+            let selected = selectionIndexPaths.first
+                ?? (numberOfItems(inSection: 0) > 0 ? IndexPath(item: 0, section: 0) : nil)
+            if [36, 76, 49].contains(event.keyCode), let index = selected {
                 openItem?(index)
+            } else if [51, 117].contains(event.keyCode), let index = selectionIndexPaths.first, canEdit {
+                markItem?(index, .pending)
+            } else if !event.modifierFlags.contains(.command), let chars = event.charactersIgnoringModifiers?.lowercased(),
+                let index = selectionIndexPaths.first
+            {
+                switch chars {
+                case "i": inspectItem?(index)
+                case "f" where canEdit: markItem?(index, .favorite)
+                case "k" where canEdit: markItem?(index, .keep)
+                case "d" where canEdit: markItem?(index, .pending)
+                default: super.keyDown(with: event)
+                }
             } else {
                 super.keyDown(with: event)
             }
         }
+        override func menu(for event: NSEvent) -> NSMenu? {
+            let point = convert(event.locationInWindow, from: nil)
+            guard let index = cell(at: point), let asset = itemForIndex?(index) else { return nil }
+            window?.makeFirstResponder(self)
+            selectionIndexPaths = [index]
+            let menu = NSMenu()
+            func add(_ title: String, _ action: Selector) {
+                let entry = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+                entry.target = self
+                entry.representedObject = index
+            }
+            add("打开预览", #selector(menuOpen(_:)))
+            add("查看关系与详细信息", #selector(menuInspect(_:)))
+            if canEdit && !asset.missing {
+                menu.addItem(.separator())
+                add(asset.favorite ? "取消收藏" : "收藏", #selector(menuFavorite(_:)))
+                add(asset.review == "pending" ? "移出待删除" : "标为待删除", #selector(menuPending(_:)))
+                add("标为保留", #selector(menuKeep(_:)))
+            }
+            if !asset.missing {
+                menu.addItem(.separator())
+                add("在 Finder 中显示原件", #selector(menuReveal(_:)))
+            }
+            return menu
+        }
+        @objc private func menuOpen(_ sender: NSMenuItem) { if let i = sender.representedObject as? IndexPath { openItem?(i) } }
+        @objc private func menuInspect(_ sender: NSMenuItem) { if let i = sender.representedObject as? IndexPath { inspectItem?(i) } }
+        @objc private func menuFavorite(_ sender: NSMenuItem) { if let i = sender.representedObject as? IndexPath { markItem?(i, .favorite) } }
+        @objc private func menuPending(_ sender: NSMenuItem) {
+            guard let i = sender.representedObject as? IndexPath, let asset = itemForIndex?(i) else { return }
+            markItem?(i, asset.review == "pending" ? .restore : .pending)
+        }
+        @objc private func menuKeep(_ sender: NSMenuItem) { if let i = sender.representedObject as? IndexPath { markItem?(i, .keep) } }
+        @objc private func menuReveal(_ sender: NSMenuItem) { if let i = sender.representedObject as? IndexPath { revealItem?(i) } }
         override func magnify(with event: NSEvent) { zoom?(event.magnification) }
     }
 
@@ -163,6 +213,25 @@
                 guard let c, c.rows.indices.contains(index.item) else { return }
                 c.model.view(c.rows[index.item])
             }
+            grid.inspectItem = { [weak c] index in
+                guard let c, c.rows.indices.contains(index.item) else { return }
+                c.model.view(c.rows[index.item])
+                c.model.showInfo = true
+            }
+            grid.markItem = { [weak c] index, action in
+                guard let c, c.rows.indices.contains(index.item) else { return }
+                c.model.quickMark(c.rows[index.item], action)
+            }
+            grid.revealItem = { [weak c] index in
+                guard let c, c.rows.indices.contains(index.item), !c.rows[index.item].missing,
+                    let url = try? c.catalog.sourceURL(c.rows[index.item].relativePath) else { return }
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
+            grid.itemForIndex = { [weak c] index in
+                guard let c, c.rows.indices.contains(index.item) else { return nil }
+                return c.rows[index.item]
+            }
+            grid.canEdit = model.canEdit
             grid.sourceForItem = { [weak c] index in
                 guard let c, c.rows.indices.contains(index.item) else { return nil }
                 guard !c.rows[index.item].missing else { return nil }
@@ -188,6 +257,7 @@
         }
         func updateNSView(_ scroll: NSScrollView, context: Context) {
             let c = context.coordinator
+            c.grid.canEdit = model.canEdit
             if abs(c.grid.frame.width - scroll.contentSize.width) > 0.5, scroll.contentSize.width > 0 {
                 c.grid.setFrameSize(NSSize(width: scroll.contentSize.width, height: c.grid.frame.height))
             }
