@@ -6,37 +6,53 @@
     #endif
     private final class LocationOutlineView: NSOutlineView {
         var revealDirectory: ((String) -> Void)?
+        var openWindowDirectory: ((RelationCollection?, String?) -> Void)?
         var refreshDirectory: ((String) -> Void)?
+        var ignoreDirectory: ((String) -> Void)?
+        var canIgnore = false
         var choose: ((FolderOutline.Node, Bool) -> Void)?
         var suppressSelectionChange = false
         override func menu(for event: NSEvent) -> NSMenu? {
             let row = row(at: convert(event.locationInWindow, from: nil))
-            guard row >= 0, let node = item(atRow: row) as? FolderOutline.Node else { return nil }
-            let targetPath: String?
-            if let path = node.path {
-                targetPath = path
-            } else if let col = node.collection, col.kind != .album {
-                targetPath = col.targetPath
-            } else {
-                targetPath = nil
-            }
-            guard let path = targetPath else { return nil }
+            guard row >= 0, let node = item(atRow: row) as? FolderOutline.Node, !node.isGroupHeader else { return nil }
+            let col = node.collection
+            let targetPath = node.path ?? node.collectionFolder ?? (col?.kind != .album ? col?.targetPath : nil)
+            guard targetPath != nil || col != nil else { return nil }
             let menu = NSMenu()
-            let revealItem = menu.addItem(withTitle: "在 Finder 中打开文件夹", action: #selector(reveal(_:)), keyEquivalent: "")
-            revealItem.target = self
-            revealItem.representedObject = path
-            if !path.isEmpty {
+            if let path = targetPath {
+                let revealItem = menu.addItem(withTitle: "在 Finder 中打开文件夹", action: #selector(reveal(_:)), keyEquivalent: "")
+                revealItem.target = self
+                revealItem.representedObject = path
+            }
+            if openWindowDirectory != nil {
+                let winItem = menu.addItem(withTitle: "在新窗口中对比打开", action: #selector(openInWindow(_:)), keyEquivalent: "")
+                winItem.target = self
+                winItem.representedObject = node
+            }
+            if let path = targetPath, !path.isEmpty {
+                menu.addItem(.separator())
                 let refreshItem = menu.addItem(withTitle: "刷新此文件夹索引", action: #selector(refreshFolder(_:)), keyEquivalent: "")
                 refreshItem.target = self
                 refreshItem.representedObject = path
                 let copyItem = menu.addItem(withTitle: "复制文件夹路径", action: #selector(copyFolderPath(_:)), keyEquivalent: "")
                 copyItem.target = self
                 copyItem.representedObject = path
+                if node.path != nil, canIgnore {
+                    menu.addItem(.separator())
+                    let ignItem = menu.addItem(withTitle: "在索引中忽略此文件夹", action: #selector(ignoreFolder(_:)), keyEquivalent: "")
+                    ignItem.target = self
+                    ignItem.representedObject = path
+                }
             }
             return menu
         }
         @objc private func reveal(_ sender: NSMenuItem) { if let path = sender.representedObject as? String { revealDirectory?(path) } }
+        @objc private func openInWindow(_ sender: NSMenuItem) {
+            guard let node = sender.representedObject as? FolderOutline.Node else { return }
+            openWindowDirectory?(node.collection, node.path ?? node.collectionFolder)
+        }
         @objc private func refreshFolder(_ sender: NSMenuItem) { if let path = sender.representedObject as? String { refreshDirectory?(path) } }
+        @objc private func ignoreFolder(_ sender: NSMenuItem) { if let path = sender.representedObject as? String { ignoreDirectory?(path) } }
         @objc private func copyFolderPath(_ sender: NSMenuItem) {
             guard let path = sender.representedObject as? String else { return }
             NSPasteboard.general.clearContents()
@@ -97,6 +113,8 @@
         let selection: Selection
         let collections: [RelationCollection]
         let shelfCounts: [Shelf: Int]
+        let folderCounts: [String: Int]
+        let openInWindow: ((RelationCollection?, String?) -> Void)?
 
         func makeCoordinator() -> Coordinator { Coordinator(model: model, catalog: catalog) }
         func makeNSView(context: Context) -> NSScrollView {
@@ -125,9 +143,12 @@
                     coordinator?.activate(node, toggleIfCurrent: wasSelected)
                 }
                 outline.revealDirectory = { [weak model] path in model?.showFolder(path) }
+                outline.openWindowDirectory = openInWindow
                 outline.refreshDirectory = { [weak model] path in model?.refreshFolder(path) }
+                outline.ignoreDirectory = { [weak model] path in model?.ignoreFolder(path) }
+                outline.canIgnore = model.canEdit
             }
-            context.coordinator.updateMeta(collections: collections, shelfCounts: shelfCounts)
+            context.coordinator.updateMeta(collections: collections, shelfCounts: shelfCounts, folderCounts: folderCounts)
             table.reloadData()
             table.expandItem(context.coordinator.group)
             if !collections.isEmpty { table.expandItem(context.coordinator.collectionsGroup) }
@@ -135,7 +156,11 @@
         }
         func updateNSView(_ scroll: NSScrollView, context: Context) {
             let c = context.coordinator
-            c.updateMeta(collections: collections, shelfCounts: shelfCounts)
+            if let outline = c.table as? LocationOutlineView {
+                outline.canIgnore = model.canEdit
+                outline.openWindowDirectory = openInWindow
+            }
+            c.updateMeta(collections: collections, shelfCounts: shelfCounts, folderCounts: folderCounts)
             if c.revision != revision {
                 c.revision = revision
                 c.refreshVisible()
@@ -148,25 +173,34 @@
             let title: String
             let shelf: Shelf?
             let path: String?
-            let collection: RelationCollection?
+            var collection: RelationCollection?
+            let collectionFolder: String?
+            let collectionAlbum: String?
             let isGroupHeader: Bool
             weak var parent: Node?
             var children: [Node]?
             var expandable = false
             var limit = 128
             var requestedChild: String?
+            var aggregatedCount = 0
             init(
                 _ title: String, path: String? = nil, shelf: Shelf? = nil, collection: RelationCollection? = nil,
-                isGroupHeader: Bool = false, parent: Node? = nil
+                collectionFolder: String? = nil, collectionAlbum: String? = nil, isGroupHeader: Bool = false, parent: Node? = nil,
+                idSuffix: String? = nil
             ) {
                 self.title = title
                 self.path = path
                 self.shelf = shelf
                 self.collection = collection
+                self.collectionFolder = collectionFolder
+                self.collectionAlbum = collectionAlbum
                 self.isGroupHeader = isGroupHeader
                 self.parent = parent
                 if let shelf { self.idKey = "shelf:" + shelf.rawValue }
+                else if let idSuffix { self.idKey = idSuffix }
                 else if let collection { self.idKey = "col:" + collection.id }
+                else if let collectionFolder { self.idKey = "colf:" + collectionFolder }
+                else if let collectionAlbum { self.idKey = "cola:" + collectionAlbum }
                 else if isGroupHeader { self.idKey = "hdr:" + title }
                 else if let path { self.idKey = "dir:" + path }
                 else { self.idKey = "more:" + (parent?.path ?? "") }
@@ -190,6 +224,7 @@
             private var lastRequested: String?
             private var reveal: String?
             private var shelfCounts = [Shelf: Int]()
+            private var folderCounts = [String: Int]()
             private var lastCollections = [RelationCollection]()
             private var didAutoExpandCollections = false
             init(model: LibraryModel, catalog: Catalog) {
@@ -197,17 +232,83 @@
                 self.catalog = catalog
                 group.expandable = true
             }
-            func updateMeta(collections: [RelationCollection], shelfCounts: [Shelf: Int]) {
-                let countsChanged = self.shelfCounts != shelfCounts
+            private static func displayMirrorSegments(for targetPath: String) -> [String] {
+                let parts = targetPath.split(separator: "/").map(String.init)
+                let markers = ["镜像", "快照", "快捷", "聚合", "合集", "shortcut", "mirror", "00_"]
+                if let idx = parts.firstIndex(where: { seg in markers.contains { seg.localizedCaseInsensitiveContains($0) } }) {
+                    return Array(parts.dropFirst(idx))
+                }
+                return parts
+            }
+            private func buildCollectionTree(_ items: [RelationCollection]) -> [Node] {
+                var topNodes = [Node]()
+                var groupLookup = [String: Node]()
+                func ensureBranch(key: String, title: String, folder: String?, album: String?, parent: Node?) -> Node {
+                    if let existing = groupLookup[key] { return existing }
+                    let node = Node(title, collectionFolder: folder, collectionAlbum: album, parent: parent, idSuffix: key)
+                    groupLookup[key] = node
+                    if let parent {
+                        parent.children = (parent.children ?? []) + [node]
+                        parent.expandable = true
+                    } else {
+                        topNodes.append(node)
+                    }
+                    return node
+                }
+                for col in items where col.kind == .directoryAlias {
+                    let n = Node(col.title, collection: col, parent: collectionsGroup, idSuffix: "col:" + col.id)
+                    n.aggregatedCount = col.count
+                    topNodes.append(n)
+                }
+                for col in items where col.kind == .mirrorFolder {
+                    let rawParts = col.targetPath.split(separator: "/").map(String.init)
+                    let shown = Self.displayMirrorSegments(for: col.targetPath)
+                    let trimmedCount = rawParts.count - shown.count
+                    var parent: Node? = nil
+                    for (i, seg) in shown.enumerated() {
+                        let actualPrefix = rawParts.prefix(trimmedCount + i + 1).joined(separator: "/")
+                        let key = "coltree:" + actualPrefix
+                        let node = ensureBranch(key: key, title: seg, folder: actualPrefix, album: nil, parent: parent)
+                        if i == shown.count - 1 {
+                            node.collection = col
+                            node.aggregatedCount = col.count
+                        }
+                        parent = node
+                    }
+                }
+                for col in items where col.kind == .album {
+                    let parts = col.targetPath.split(separator: "/").map(String.init)
+                    var parent: Node? = nil
+                    for (i, seg) in parts.enumerated() {
+                        let prefix = parts.prefix(i + 1).joined(separator: "/")
+                        let key = "colalb:" + prefix
+                        let node = ensureBranch(key: key, title: seg, folder: nil, album: prefix, parent: parent)
+                        if i == parts.count - 1 {
+                            node.collection = col
+                            node.aggregatedCount = col.count
+                        }
+                        parent = node
+                    }
+                }
+                func rollUp(_ node: Node) -> Int {
+                    guard let children = node.children, !children.isEmpty else { return node.aggregatedCount }
+                    let sum = children.reduce(0) { $0 + rollUp($1) }
+                    if node.aggregatedCount == 0 { node.aggregatedCount = sum }
+                    return node.aggregatedCount
+                }
+                for n in topNodes { _ = rollUp(n) }
+                return topNodes
+            }
+            func updateMeta(collections: [RelationCollection], shelfCounts: [Shelf: Int], folderCounts: [String: Int]) {
+                let countsChanged = self.shelfCounts != shelfCounts || self.folderCounts != folderCounts
                 let collectionsChanged = lastCollections != collections
                 self.shelfCounts = shelfCounts
+                self.folderCounts = folderCounts
                 if collectionsChanged {
                     let hadCollections = !lastCollections.isEmpty
                     lastCollections = collections
                     collectionsGroup.expandable = !collections.isEmpty
-                    collectionsGroup.children = collections.map {
-                        Node($0.title, collection: $0, parent: collectionsGroup)
-                    }
+                    collectionsGroup.children = buildCollectionTree(collections)
                     let expanded = (0..<table.numberOfRows).compactMap { self.table.item(atRow: $0) as? Node }
                         .filter { self.table.isItemExpanded($0) }
                     updating = true
@@ -221,7 +322,9 @@
                     syncSelection()
                 } else if countsChanged {
                     for row in 0..<table.numberOfRows {
-                        if let node = table.item(atRow: row) as? Node, node.shelf != nil || node.collection != nil {
+                        if let node = table.item(atRow: row) as? Node,
+                            node.shelf != nil || node.collection != nil || node.collectionFolder != nil || node.path != nil
+                        {
                             table.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: 0))
                         }
                     }
@@ -363,6 +466,8 @@
                     case .directoryAlias, .mirrorFolder: return s.album == nil && s.folder == col.targetPath
                     }
                 }
+                if let cf = node.collectionFolder { return s.album == nil && s.folder == cf }
+                if let ca = node.collectionAlbum { return s.album == ca && s.folder == nil }
                 if let folder = s.folder { return s.album == nil && node.path == folder && node !== group }
                 return s.album == nil && node.shelf == s.shelf
             }
@@ -384,7 +489,9 @@
             }
             func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool {
                 guard let node = item as? Node, !node.isGroupHeader else { return false }
-                if node.path == nil, node.shelf == nil, node.collection == nil, let parent = node.parent {
+                if node.path == nil, node.shelf == nil, node.collection == nil,
+                    node.collectionFolder == nil, node.collectionAlbum == nil, let parent = node.parent
+                {
                     parent.limit += 128
                     load(parent)
                     return false
@@ -405,6 +512,10 @@
                         case .directoryAlias, .mirrorFolder: model.change(.all, folder: col.targetPath)
                         case .album: model.change(.all, album: col.targetPath)
                         }
+                    } else if let cf = node.collectionFolder {
+                        model.change(.all, folder: cf)
+                    } else if let ca = node.collectionAlbum {
+                        model.change(.all, album: ca)
                     } else if let shelf = node.shelf {
                         model.change(shelf)
                     } else if let path = node.path {
@@ -456,12 +567,14 @@
                     case .mirrorFolder: symbol = "photo.stack"
                     case .album: symbol = "rectangle.stack"
                     }
-                } else if node === collectionsGroup { symbol = "square.stack.3d.up.fill" }
+                } else if node.collectionFolder != nil { symbol = "folder.badge.gearshape" }
+                else if node.collectionAlbum != nil { symbol = "rectangle.stack" }
+                else if node === collectionsGroup { symbol = "square.stack.3d.up.fill" }
                 else if groupRow { symbol = "folder.fill" }
                 else if node.path == nil { symbol = "ellipsis" }
                 else { symbol = "folder" }
                 cell.imageView?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-                cell.folder = (node.path != nil || node.collection != nil) && !groupRow
+                cell.folder = (node.path != nil || node.collection != nil || node.collectionFolder != nil || node.collectionAlbum != nil) && !groupRow
                 cell.section = groupRow
                 cell.textField?.stringValue = node.title
                 cell.textField?.font = groupRow ? .preferredFont(forTextStyle: .subheadline) : .preferredFont(forTextStyle: .body)
@@ -469,12 +582,20 @@
                     cell.countLabel.stringValue = count.formatted()
                 } else if let col = node.collection, col.count > 0 {
                     cell.countLabel.stringValue = col.count.formatted()
+                } else if node.aggregatedCount > 0 {
+                    cell.countLabel.stringValue = node.aggregatedCount.formatted()
+                } else if let path = node.path, !path.isEmpty, let count = folderCounts[path], count > 0 {
+                    cell.countLabel.stringValue = count.formatted()
                 } else {
                     cell.countLabel.stringValue = ""
                 }
                 cell.updateColors()
                 if let col = node.collection {
                     cell.toolTip = "\(col.targetPath)（\(col.count.formatted()) 项）"
+                } else if let cf = node.collectionFolder {
+                    cell.toolTip = node.aggregatedCount > 0 ? "\(cf)（\(node.aggregatedCount.formatted()) 项）" : cf
+                } else if let path = node.path, !path.isEmpty, let count = folderCounts[path], count > 0 {
+                    cell.toolTip = "\(path)（\(count.formatted()) 项）"
                 } else {
                     cell.toolTip = node.shelf == .missing ? Shelf.missingHelp : (node.path?.isEmpty == false ? node.path : node.title)
                 }

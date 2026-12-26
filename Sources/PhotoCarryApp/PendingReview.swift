@@ -9,6 +9,9 @@ struct PendingReview: View {
     @Environment(\.dismiss) private var dismiss
     @ViewState private var groups: [(folder: String, files: [PendingOriginal])]?
     @ViewState private var shortcutRefs = [String: [String]]()
+    @ViewState private var brokenLinks: [BrokenShortcut]?
+    @ViewState private var checkingBroken = false
+    @ViewState private var confirmTrashBroken = false
     @ViewState private var problem: String?
     @ViewState private var checking: String?
     @ViewState private var revision = 0
@@ -24,6 +27,32 @@ struct PendingReview: View {
                     .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
             if let problem { Text(problem).font(.callout).foregroundStyle(.red).textSelection(.enabled) }
+            if let brokenLinks {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(brokenLinks.isEmpty ? "快捷方式断链自检：未发现失效软链接" : "发现 \(brokenLinks.count) 条失效快捷链接（原件已不在原位置）")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(brokenLinks.isEmpty ? Color.secondary : Color.orange)
+                        Spacer()
+                        if !brokenLinks.isEmpty && !catalog.readOnly {
+                            Button("移入废纸篓 (\(brokenLinks.count))", role: .destructive) { confirmTrashBroken = true }
+                                .buttonStyle(.bordered)
+                        }
+                    }
+                    if !brokenLinks.isEmpty {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 3) {
+                                ForEach(brokenLinks.prefix(80)) { link in
+                                    Text("\(link.relativePath)  →  \(link.target)")
+                                        .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                                }
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                        }.frame(maxHeight: 95)
+                    }
+                }
+                .padding(10)
+                .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+            }
             if let groups, groups.isEmpty {
                 ContentUnavailableView("没有待处理的原件", systemImage: "tray")
             } else if let groups {
@@ -59,11 +88,18 @@ struct PendingReview: View {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             HStack {
-                Button("刷新清单") { revision += 1 }.disabled(checking != nil)
+                Button("刷新清单") { revision += 1 }.disabled(checking != nil || checkingBroken)
+                Button(checkingBroken ? "正在检查断链…" : "检查失效快捷链接") { scanBrokenShortcuts() }
+                    .disabled(checking != nil || checkingBroken || catalog.source.isCloud)
                 Spacer()
                 Button("完成") { dismiss() }.keyboardShortcut(.defaultAction)
             }
-        }.padding(20).frame(minWidth: 520, idealWidth: 620, minHeight: 360, idealHeight: 480)
+        }.padding(20).frame(minWidth: 540, idealWidth: 640, minHeight: 380, idealHeight: 520)
+        .confirmationDialog("确认将这 \(brokenLinks?.count ?? 0) 条失效快捷链接移入废纸篓？", isPresented: $confirmTrashBroken) {
+            Button("移入废纸篓", role: .destructive) { moveBrokenToTrash() }
+        } message: {
+            Text("仅移除指向缺失目标的快捷方式符号链接，不会改动任何实体原件。")
+        }
         .task(id: revision) {
             do {
                 let result = try await offMain {
@@ -77,6 +113,30 @@ struct PendingReview: View {
                 groups = result.0.map { (folder: $0.key, files: $0.value) }
                 problem = nil
             } catch { if !Task.isCancelled { groups = []; shortcutRefs = [:]; problem = error.localizedDescription } }
+        }
+    }
+
+    private func scanBrokenShortcuts() {
+        checkingBroken = true
+        problem = nil
+        Task {
+            defer { checkingBroken = false }
+            do {
+                brokenLinks = try await offMain { try catalog.brokenShortcuts() }
+            } catch { problem = error.localizedDescription }
+        }
+    }
+
+    private func moveBrokenToTrash() {
+        guard let list = brokenLinks, !list.isEmpty else { return }
+        checkingBroken = true
+        problem = nil
+        Task {
+            defer { checkingBroken = false }
+            do {
+                _ = try await offMain { try catalog.trashBrokenShortcuts(list) }
+                brokenLinks = []
+            } catch { problem = error.localizedDescription }
         }
     }
 

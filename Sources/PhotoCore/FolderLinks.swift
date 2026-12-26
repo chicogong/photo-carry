@@ -12,6 +12,15 @@ public struct RelationCollection: Identifiable, Hashable, Sendable {
     public var id: String { kind.rawValue + "|" + targetPath }
 }
 
+/// A dangling file symlink inside a shortcut/mirror directory whose target original is gone.
+public struct BrokenShortcut: Identifiable, Hashable, Sendable {
+    public let folder: String
+    public let name: String
+    public let relativePath: String
+    public let target: String
+    public var id: String { relativePath }
+}
+
 /// Complete relationship summary for a single asset: resources, album memberships, and shortcut references.
 public struct AssetRelations: Sendable {
     public let resources: [Resource]
@@ -304,18 +313,20 @@ extension Catalog {
 
     @discardableResult public func prepareShortcutCollections() throws -> Bool {
         guard !source.isCloud else { return false }
+        let ignored = (try? ignoredFolders()) ?? []
         var changed = false
         let existingAliases = try directoryAliases()
         var aliasParents = [""]
         let extraParents = try reader.run(
             "SELECT path FROM folders WHERE (length(path)-length(replace(path,'/','')))<=1 ORDER BY path LIMIT 64"
         ).map { $0[0].string }
-        aliasParents.append(contentsOf: extraParents)
+        aliasParents.append(contentsOf: extraParents.filter { !Self.isIgnoredPath($0, list: ignored) })
         try prepareDirectoryAliases(at: Array(Set(aliasParents)).sorted())
         if existingAliases.count != (try directoryAliases()).count { changed = true }
         let totalFolders = Int(try reader.run("SELECT count(*) FROM folders")[0][0].integer)
         if totalFolders <= 64 {
             let topFolders = try reader.run("SELECT path FROM folders WHERE parent='' ORDER BY path").map { $0[0].string }
+                .filter { !Self.isIgnoredPath($0, list: ignored) }
             for folder in topFolders {
                 try Task.checkCancellation()
                 if try prepareFolderLinks(folder) { changed = true }
@@ -331,15 +342,85 @@ extension Catalog {
             """
         ).map { $0[0].string }
         let linkedDirs = try linkDB.run("SELECT DISTINCT folder FROM folder_links ORDER BY folder").map { $0[0].string }
-        let targets = Array(Set(patternDirs + linkedDirs)).sorted()
+        let targets = Array(Set(patternDirs + linkedDirs))
+            .filter { !Self.isIgnoredPath($0, list: ignored) }
+            .sorted()
         let indexed = try linkDB.run("SELECT folder,stamp FROM link_stamps")
         let stamps = Dictionary(uniqueKeysWithValues: indexed.map { ($0[0].string, $0[1].double) })
         let stale = linkedDirs.filter { path in
-            (try? Disk.child(root, path)).flatMap { try? Disk.node($0) } == nil
+            Self.isIgnoredPath(path, list: ignored) || (try? Disk.child(root, path)).flatMap { try? Disk.node($0) } == nil
         }
         if try scanLinkDirectories(targets, stamps: stamps, staleFolders: stale, changed: {}) { changed = true }
         return changed
     }
+
+    /// Find symlinks inside known shortcut/mirror directories whose targets inside the library no longer exist.
+    public func brokenShortcuts(limit: Int = 500) throws -> [BrokenShortcut] {
+        guard !source.isCloud else { return [] }
+        let ignored = (try? ignoredFolders()) ?? []
+        let dirs = try linkDB.run(
+            "SELECT DISTINCT folder FROM folder_links WHERE folder NOT LIKE 'PhotoCarry 整理%' ORDER BY folder"
+        ).map { $0[0].string }.filter { !Self.isIgnoredPath($0, list: ignored) }
+        var broken = [BrokenShortcut]()
+        for folder in dirs {
+            try Task.checkCancellation()
+            guard let dir = try? Disk.child(root, folder), let stream = opendir(dir.path) else { continue }
+            defer { closedir(stream) }
+            while let entry = readdir(stream) {
+                try Task.checkCancellation()
+                let type = Int32(entry.pointee.d_type)
+                if type != DT_LNK && type != DT_UNKNOWN { continue }
+                let name = withUnsafeBytes(of: &entry.pointee.d_name) {
+                    String(cString: $0.baseAddress!.assumingMemoryBound(to: CChar.self))
+                }
+                guard !name.hasPrefix("."), MediaKind.identify((name as NSString).pathExtension) != nil else { continue }
+                let linkURL = dir.appendingPathComponent(name)
+                guard let st = try? Disk.node(linkURL), (st.st_mode & S_IFMT) == S_IFLNK,
+                    let raw = try? Disk.fm.destinationOfSymbolicLink(atPath: linkURL.path),
+                    let target = targetPath(raw, from: folder)
+                else { continue }
+                let parts = target.split(separator: "/").map(String.init)
+                let parentURL = parts.count > 1
+                    ? (try? Disk.child(root, parts.dropLast().joined(separator: "/")))
+                    : root
+                let targetExists = parts.last.flatMap { leaf in
+                    parentURL.flatMap { try? Disk.node($0.appendingPathComponent(leaf)) }
+                } != nil
+                if !targetExists {
+                    let rel = folder + "/" + name
+                    broken.append(BrokenShortcut(folder: folder, name: name, relativePath: rel, target: target))
+                    if broken.count >= limit { return broken }
+                }
+            }
+        }
+        return broken
+    }
+
+    #if os(macOS)
+    /// Move confirmed dangling shortcut symlinks to Trash without modifying any real media files.
+    @discardableResult public func trashBrokenShortcuts(_ items: [BrokenShortcut]) throws -> Int {
+        try requireWrite()
+        try checkConnection()
+        var trashed = [BrokenShortcut]()
+        for item in items {
+            guard !item.name.isEmpty, item.name != ".", item.name != "..", !item.name.contains("/") else { continue }
+            let dir = try Disk.child(root, item.folder)
+            let url = dir.appendingPathComponent(item.name)
+            guard let st = try Disk.node(url), (st.st_mode & S_IFMT) == S_IFLNK else { continue }
+            try Disk.fm.trashItem(at: url, resultingItemURL: nil)
+            trashed.append(item)
+        }
+        if !trashed.isEmpty {
+            try linkDB.transaction {
+                for item in trashed {
+                    try linkDB.run("DELETE FROM folder_links WHERE folder=? AND target=?", [.text(item.folder), .text(item.target)])
+                    try linkDB.run("DELETE FROM link_stamps WHERE folder=?", [.text(item.folder)])
+                }
+            }
+        }
+        return trashed.count
+    }
+    #endif
 
     /// Gather companion resources, albums, shortcut folder references, linked devices, and image pixel dimensions.
     public func relations(for item: Asset) throws -> AssetRelations {
