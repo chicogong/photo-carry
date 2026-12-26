@@ -344,3 +344,73 @@ import Testing
     try cat.scan(folders: legacyChanged, changedOnly: true)
     #expect(try cat.count() == 4)
 }
+
+@Test func phase2OrderingBatchIgnoreBrokenAndMissingCleanup() throws {
+    let f = try Fixture()
+    defer { f.remove() }
+    let bigURL = try f.put("Media/big.jpg", Data(repeating: 0xAB, count: 4096))
+    let smallURL = try f.put("Media/small.jpg", Data(repeating: 0xCD, count: 512))
+    let goneURL = try f.put("Media/gone.jpg", Fixture.jpeg)
+    let debugURL = try f.put("Ledger/debug.png", Fixture.jpeg)
+    let mirror = f.url.appendingPathComponent("Mirror")
+    let subMirror = mirror.appendingPathComponent("Sub")
+    try FileManager.default.createDirectory(at: subMirror, withIntermediateDirectories: true)
+    let validLink = mirror.appendingPathComponent("big.jpg")
+    let brokenLink = mirror.appendingPathComponent("gone.jpg")
+    let nestedLink = subMirror.appendingPathComponent("small.jpg")
+    try FileManager.default.createSymbolicLink(atPath: validLink.path, withDestinationPath: "../Media/big.jpg")
+    try FileManager.default.createSymbolicLink(atPath: brokenLink.path, withDestinationPath: "../Media/gone.jpg")
+    try FileManager.default.createSymbolicLink(atPath: nestedLink.path, withDestinationPath: "../../Media/small.jpg")
+
+    let cat = try Catalog(root: f.url)
+    try cat.scan()
+    try cat.prepareShortcutCollections()
+
+    // 1. Order by size (largest / smallest) and position lookup
+    var largest = Selection()
+    largest.order = .largest
+    let ascDesc = try cat.page(largest)
+    #expect(ascDesc.first?.name == "big.jpg" && ascDesc.last?.name == "small.jpg")
+    if let big = ascDesc.first, let small = ascDesc.last {
+        #expect(try cat.position(id: small.id, in: largest) == ascDesc.count - 1)
+
+        // 2. Atomic batch mark & single-step undo
+        try cat.mark([big.id, small.id], .pending)
+        #expect(try cat.asset(id: big.id)?.review == "pending")
+        #expect(try cat.asset(id: small.id)?.review == "pending")
+        #expect(try cat.undoCount() == 1)
+        _ = try cat.undo()
+        #expect(try cat.asset(id: big.id)?.review == "")
+        #expect(try cat.asset(id: small.id)?.review == "")
+    }
+
+    // 3. Folder counts propagate upward cleanly for both physical folders and pure-shortcut parent containers
+    let fCounts = try cat.folderCounts()
+    #expect((fCounts["Media"] ?? 0) == 3)
+    #expect((fCounts["Mirror/Sub"] ?? 0) == 1)
+    #expect((fCounts["Mirror"] ?? 0) == 3)
+
+    // 4. Ignore folder removes SQLite index rows only without deleting disk file
+    try cat.ignoreFolder("Ledger")
+    #expect(try cat.ignoredFolders() == ["Ledger"])
+    #expect(try cat.count() == 3)
+    #expect(FileManager.default.fileExists(atPath: debugURL.path))
+    try cat.unignoreFolder("Ledger")
+    try cat.scan(folders: ["Ledger"], changedOnly: true)
+    #expect(try cat.count() == 4)
+
+    // 5. Missing cleanup + broken shortcut trashing
+    try FileManager.default.removeItem(at: goneURL)
+    try cat.scan()
+    let missingSummary = try cat.missingFolderSummary()
+    #expect(missingSummary.first?.folder == "Media" && missingSummary.first?.count == 1)
+    let broken = try cat.brokenShortcuts()
+    #expect(broken.count == 1 && broken[0].name == "gone.jpg")
+    let trashedCount = try cat.trashBrokenShortcuts(broken)
+    #expect(trashedCount == 1)
+    #expect(!FileManager.default.fileExists(atPath: brokenLink.path))
+    #expect(FileManager.default.fileExists(atPath: validLink.path))
+    #expect(FileManager.default.fileExists(atPath: bigURL.path) && FileManager.default.fileExists(atPath: smallURL.path))
+    #expect(try cat.purgeMissingEntries(in: "Media") == 1)
+    #expect(try cat.missingFolderSummary().isEmpty)
+}

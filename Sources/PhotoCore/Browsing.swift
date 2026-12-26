@@ -25,12 +25,14 @@ public enum Shelf: String, CaseIterable, Sendable, Codable {
     }
 }
 public enum Order: String, CaseIterable, Codable, Sendable {
-    case newest, oldest, name
+    case newest, oldest, name, largest, smallest
     public var title: String {
         switch self {
         case .newest: return "最近拍摄"
         case .oldest: return "最早拍摄"
         case .name: return "文件名称"
+        case .largest: return "文件最大"
+        case .smallest: return "文件最小"
         }
     }
 }
@@ -218,19 +220,21 @@ extension Catalog {
         } else if links {
             source = " FROM assets a LEFT JOIN flags f ON f.id=a.id"
         } else {
-            let index: String
+            let index: String?
             if s.folder?.isEmpty == false && s.album == nil {
                 index = s.includeSubfolders ? "asset_path" : "asset_folder_timeline"
             } else if s.shelf == .missing {
                 index = "asset_missing"
             } else if monthIndex || !s.month.isEmpty {
                 index = "asset_month"
+            } else if [.largest, .smallest].contains(s.order) {
+                index = hasSizeIndex ? "asset_size" : nil
             } else if s.shelf == .videos && s.order != .name {
                 index = "asset_video"
             } else {
                 index = s.order == .name ? "asset_name" : "asset_timeline"
             }
-            source = " FROM assets a INDEXED BY " + index + " LEFT JOIN flags f ON f.id=a.id"
+            source = " FROM assets a" + (index.map { " INDEXED BY " + $0 } ?? "") + " LEFT JOIN flags f ON f.id=a.id"
         }
         return (source + " WHERE " + terms.joined(separator: " AND "), args)
     }
@@ -297,7 +301,7 @@ extension Catalog {
         }
     }
     private func fetchPage(_ s: Selection, offset: Int, limit: Int, links: Bool, connection: Database) throws -> [Asset] {
-        if let folder = plainFolder(s), s.order != .name {
+        if let folder = plainFolder(s), s.order == .newest || s.order == .oldest {
             return try folderPage(folder, order: s.order, offset: offset, limit: limit, links: links, connection: connection)
         }
         let (from, args) = predicate(s, links: links, linkSearch: !s.search.isEmpty)
@@ -306,6 +310,8 @@ extension Catalog {
         case .newest: (ordering, reverseOrder) = ("a.taken DESC,a.path", "a.taken,a.path DESC")
         case .oldest: (ordering, reverseOrder) = ("a.taken,a.path DESC", "a.taken DESC,a.path")
         case .name: (ordering, reverseOrder) = ("a.name COLLATE NOCASE,a.path", "a.name COLLATE NOCASE DESC,a.path DESC")
+        case .largest: (ordering, reverseOrder) = ("a.size DESC,a.path", "a.size,a.path DESC")
+        case .smallest: (ordering, reverseOrder) = ("a.size,a.path DESC", "a.size DESC,a.path")
         }
         if offset >= 1024, s.shelf != .missing, let total = totalQuery(for: s) {
             let n = try connection.run(total)[0][0].integer
@@ -457,34 +463,126 @@ extension Catalog {
     }
 
     public func mark(_ id: String, _ action: ReviewAction) throws {
+        try mark([id], action)
+    }
+
+    /// Apply a review action or favorite toggle across one or many items under a single atomic undo step.
+    public func mark(_ ids: [String], _ action: ReviewAction) throws {
+        let unique = Array(Set(ids))
+        guard !unique.isEmpty else { return }
         try requireWrite()
+        var singleTouched: String?
         try db.transaction {
-            guard let item = try asset(id: id), !item.missing else { throw CarryError("原件索引已发生变化，请刷新。") }
-            if !source.isCloud, try db.run("SELECT 1 FROM identity_hints WHERE id=?", [.text(id)]).isEmpty,
-                let url = try? sourceURL(item.relativePath), let hint = try? Self.sample(url)
-            {
-                try db.run(
-                    "INSERT OR IGNORE INTO identity_hints VALUES(?,?,?,?)",
-                    [.text(id), .int(item.size), .real(item.modified), .text(hint)])
+            var loaded = [Asset]()
+            loaded.reserveCapacity(unique.count)
+            for id in unique {
+                guard let item = try asset(id: id), !item.missing else {
+                    throw CarryError("原件索引已发生变化，请刷新。")
+                }
+                if !source.isCloud, try db.run("SELECT 1 FROM identity_hints WHERE id=?", [.text(id)]).isEmpty,
+                    let url = try? sourceURL(item.relativePath), let hint = try? Self.sample(url)
+                {
+                    try db.run(
+                        "INSERT OR IGNORE INTO identity_hints VALUES(?,?,?,?)",
+                        [.text(id), .int(item.size), .real(item.modified), .text(hint)])
+                }
+                loaded.append(item)
             }
+            let targetFavorite = action == .favorite ? !loaded.allSatisfy(\.favorite) : false
             let op = UUID().uuidString
-            let newFavorite = action == .favorite ? !item.favorite : item.favorite
-            let review: String
-            switch action {
-            case .pending: review = "pending"
-            case .keep: review = "keep"
-            case .restore: review = ""
-            case .favorite: review = item.review
+            var changed = [String]()
+            for item in loaded {
+                let newFavorite = action == .favorite ? targetFavorite : item.favorite
+                let review: String
+                switch action {
+                case .pending: review = "pending"
+                case .keep: review = "keep"
+                case .restore: review = ""
+                case .favorite: review = item.review
+                }
+                guard newFavorite != item.favorite || review != item.review else { continue }
+                try db.run(
+                    "INSERT INTO history(op,id,favorite,review) VALUES(?,?,?,?)",
+                    [.text(op), .text(item.id), .int(item.favorite ? 1 : 0), .text(item.review)])
+                try db.run(
+                    "INSERT OR REPLACE INTO flags VALUES(?,?,?)",
+                    [.text(item.id), .int(newFavorite ? 1 : 0), .text(review)])
+                changed.append(item.id)
             }
-            guard newFavorite != item.favorite || review != item.review else { return }
-            try db.run(
-                "INSERT INTO history(op,id,favorite,review) VALUES(?,?,?,?)",
-                [.text(op), .text(id), .int(item.favorite ? 1 : 0), .text(item.review)])
-            try db.run(
-                "INSERT OR REPLACE INTO flags VALUES(?,?,?)", [.text(id), .int(newFavorite ? 1 : 0), .text(review)])
+            guard !changed.isEmpty else { return }
+            singleTouched = changed.count == 1 ? changed[0] : nil
             try trimHistory()
         }
-        try refreshReviewFolders(assetID: id)
+        try refreshReviewFolders(assetID: singleTouched)
+    }
+
+    /// Return aggregated live item counts (including descendants and pure shortcut folders) per directory path.
+    public func folderCounts() throws -> [String: Int] {
+        var realTotals = [String: Int]()
+        for r in try statistics.run(
+            "SELECT folder,count(*) FROM assets WHERE owner IS NULL AND kind!='sidecar' AND missing=0 GROUP BY folder"
+        ) {
+            realTotals[r[0].string, default: 0] += Int(r[1].integer)
+        }
+        let parents = try reader.run("SELECT path,parent FROM folders").map { ($0[0].string, $0[1].string) }
+        let bottomUp = parents.sorted(by: { $0.0.count > $1.0.count })
+        for (path, parent) in bottomUp where !parent.isEmpty {
+            realTotals[parent, default: 0] += realTotals[path] ?? 0
+        }
+        var linkTotals = [String: Int]()
+        let linkSource: Database
+        if !readOnly, !transient, (try? statistics.run("SELECT 1 FROM sqlite_master WHERE name='folder_links'").isEmpty) == false {
+            linkSource = statistics
+        } else {
+            linkSource = linkDB
+        }
+        for r in try linkSource.run("SELECT folder,count(*) FROM folder_links WHERE folder NOT LIKE 'PhotoCarry 整理%' GROUP BY folder") {
+            linkTotals[r[0].string, default: 0] += Int(r[1].integer)
+        }
+        for (path, parent) in bottomUp where !parent.isEmpty {
+            linkTotals[parent, default: 0] += linkTotals[path] ?? 0
+        }
+        var result = realTotals
+        for (folder, count) in linkTotals where count > 0 && (result[folder] ?? 0) == 0 {
+            result[folder] = count
+        }
+        return result
+    }
+
+    /// Group missing-original catalog entries by original folder so resolved deletions can be pruned safely.
+    public func missingFolderSummary() throws -> [(folder: String, count: Int, bytes: Int64)] {
+        try statistics.run(
+            """
+            SELECT folder,count(*),coalesce(sum(size),0) FROM assets
+            WHERE owner IS NULL AND kind!='sidecar' AND missing=1
+            GROUP BY folder ORDER BY count(*) DESC, folder
+            """
+        ).map { ($0[0].string, Int($0[1].integer), $0[2].integer) }
+    }
+
+    /// Remove confirmed missing-original rows from the SQLite catalog without touching files on disk.
+    @discardableResult public func purgeMissingEntries(in folder: String? = nil) throws -> Int {
+        try requireWrite()
+        try checkConnection()
+        var removed = 0
+        try db.transaction {
+            let scopeArgs: [SQL] = folder.map { [.text($0)] } ?? []
+            let bareCond = folder == nil ? "missing=1" : "missing=1 AND folder=?"
+            let primaryCond = "owner IS NULL AND " + bareCond
+            let ownerCond = folder == nil ? "o.missing=1" : "o.missing=1 AND o.folder=?"
+            for table in ["history", "flags", "memberships", "photos_links", "identity_hints", "known_parts"] {
+                let col = table == "memberships" ? "asset" : "id"
+                try db.run(
+                    "DELETE FROM \(table) WHERE \(col) IN (SELECT id FROM assets WHERE \(primaryCond) UNION SELECT p.id FROM assets p JOIN assets o ON o.id=p.owner WHERE \(ownerCond))",
+                    scopeArgs + scopeArgs)
+            }
+            try db.run(
+                "DELETE FROM assets WHERE owner IN (SELECT id FROM assets WHERE \(primaryCond))",
+                scopeArgs)
+            try db.run("DELETE FROM assets WHERE \(bareCond)", scopeArgs)
+            removed = Int(try db.run("SELECT changes()")[0][0].integer)
+        }
+        return removed
     }
     public func restorePending() throws {
         try requireWrite()
@@ -576,10 +674,16 @@ extension Catalog {
         guard try !connection.run("SELECT 1" + from + " AND a.id=?", args + [.text(id)]).isEmpty else { return nil }
         let condition: String
         let values: [SQL]
-        if selection.order == .name {
+        switch selection.order {
+        case .name:
             condition = "(a.name COLLATE NOCASE<? OR (a.name COLLATE NOCASE=? AND a.path<?))"
             values = [.text(a.name), .text(a.name), .text(a.relativePath)]
-        } else {
+        case .largest, .smallest:
+            let op = selection.order == .largest ? ">" : "<"
+            let pathOp = selection.order == .largest ? "<" : ">"
+            condition = "(a.size\(op)? OR (a.size=? AND a.path\(pathOp)?))"
+            values = [.int(a.size), .int(a.size), .text(a.relativePath)]
+        case .newest, .oldest:
             condition =
                 "(a.taken" + (selection.order == .newest ? ">" : "<") + "? OR (a.taken=? AND a.path"
                 + (selection.order == .newest ? "<" : ">") + "?))"
@@ -591,10 +695,16 @@ extension Catalog {
         var before = condition
         var bounds = args + values
         if selection.shelf == .missing {
-            let dateTie = selection.order == .name ? "" : " AND a.taken=?"
-            before = "(" + condition + " OR (a.path=? AND a.id<?" + dateTie + "))"
+            let tie: String
+            switch selection.order {
+            case .name: tie = ""
+            case .largest, .smallest: tie = " AND a.size=?"
+            case .newest, .oldest: tie = " AND a.taken=?"
+            }
+            before = "(" + condition + " OR (a.path=? AND a.id<?" + tie + "))"
             bounds += [.text(a.relativePath), .text(id)]
-            if selection.order != .name { bounds.append(.real(a.captureDate.timeIntervalSince1970)) }
+            if selection.order == .largest || selection.order == .smallest { bounds.append(.int(a.size)) }
+            else if selection.order == .newest || selection.order == .oldest { bounds.append(.real(a.captureDate.timeIntervalSince1970)) }
         }
         return Int(try connection.run("SELECT count(*)" + from + " AND " + before, bounds).first?[0].integer ?? 0)
     }

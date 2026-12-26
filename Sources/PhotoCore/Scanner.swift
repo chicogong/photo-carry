@@ -123,16 +123,16 @@ private struct DirectoryInventory {
     let stamp: Double
     let children: [String]
     let files: [FileStamp]
-    static func read(_ catalog: Catalog, path: String) throws -> Self {
+    static func read(_ catalog: Catalog, path: String, ignored: [String] = []) throws -> Self {
         let dir = try Disk.child(catalog.root, path)
         if catalog.source.isCloud {
             return try coordinatedRead(dir, options: .immediatelyAvailableMetadataOnly) {
-                try Self(dir: $0, path: path, libraryID: catalog.info.libraryId, source: catalog.source)
+                try Self(dir: $0, path: path, libraryID: catalog.info.libraryId, source: catalog.source, ignored: ignored)
             }
         }
-        return try Self(dir: dir, path: path, libraryID: catalog.info.libraryId, source: catalog.source)
+        return try Self(dir: dir, path: path, libraryID: catalog.info.libraryId, source: catalog.source, ignored: ignored)
     }
-    private init(dir: URL, path: String, libraryID: UUID, source: FolderSource) throws {
+    private init(dir: URL, path: String, libraryID: UUID, source: FolderSource, ignored: [String]) throws {
         self.path = path
         let keys: Set<URLResourceKey> = [
             .isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey, .contentModificationDateKey, .fileSizeKey,
@@ -163,7 +163,8 @@ private struct DirectoryInventory {
             let v = try url.resourceValues(forKeys: keys)
             guard v.isSymbolicLink != true else { continue }
             if v.isDirectory == true {
-                children.append(path.isEmpty ? name : path + "/" + name)
+                let child = path.isEmpty ? name : path + "/" + name
+                if !Catalog.isIgnoredPath(child, list: ignored) { children.append(child) }
             } else if v.isRegularFile == true, MediaKind.identify(url.pathExtension) != nil {
                 if let size = v.fileSize, let time = v.contentModificationDate,
                     let f = FileStamp(
@@ -210,11 +211,68 @@ extension Catalog {
             .timeIntervalSince1970 != stored[0].double
     }
 
+    /// List folder prefixes excluded from catalog scanning and browsing.
+    public func ignoredFolders() throws -> [String] {
+        guard let text = try reader.run("SELECT value FROM settings WHERE key='ignoredFolders'").first?[0].string,
+            let list = try? JSONDecoder().decode([String].self, from: Data(text.utf8))
+        else { return [] }
+        return list
+    }
+
+    static func isIgnoredPath(_ path: String, list: [String]) -> Bool {
+        !path.isEmpty && list.contains { path == $0 || path.hasPrefix($0 + "/") }
+    }
+
+    /// Exclude a folder from the catalog index without touching any file on disk.
+    public func ignoreFolder(_ folder: String) throws {
+        try requireWrite()
+        let parts = try Disk.components(folder)
+        guard !parts.isEmpty else { throw CarryError("不能忽略图库根目录。") }
+        let clean = parts.joined(separator: "/")
+        try checkConnection()
+        var current = try ignoredFolders()
+        if !current.contains(clean) {
+            current.append(clean)
+            current.sort()
+        }
+        let encoded = String(decoding: try JSONEncoder().encode(current), as: UTF8.self)
+        let bounds: [SQL] = [.text(clean), .text(clean + "/"), .text(clean + "0")]
+        let subRange: [SQL] = [.text(clean + "/"), .text(clean + "0")]
+        try db.transaction {
+            try db.run("INSERT OR REPLACE INTO settings VALUES('ignoredFolders',?)", [.text(encoded)])
+            let condition = "folder=? OR (path>=? AND path<?)"
+            for table in ["history", "flags", "memberships", "photos_links", "identity_hints", "known_parts"] {
+                let col = table == "memberships" ? "asset" : "id"
+                try db.run("DELETE FROM \(table) WHERE \(col) IN (SELECT id FROM assets WHERE \(condition))", bounds)
+            }
+            try db.run("DELETE FROM assets WHERE \(condition)", bounds)
+            try db.run("DELETE FROM folders WHERE path=? OR (path>=? AND path<?)", bounds)
+            try db.run("DELETE FROM folder_stamp WHERE path=? OR (path>=? AND path<?)", bounds)
+            try db.run("DELETE FROM scan_queue WHERE path=? OR (path>=? AND path<?)", bounds)
+            try db.run("DELETE FROM scan_cursor WHERE folder=? OR (folder>=? AND folder<?)", bounds)
+            try db.run("DELETE FROM folder_links WHERE folder=? OR (folder>=? AND folder<?)", bounds)
+            try db.run("DELETE FROM folder_links WHERE target>=? AND target<?", subRange)
+            try db.run("DELETE FROM link_stamps WHERE folder=? OR (folder>=? AND folder<?)", bounds)
+            try db.run("DELETE FROM folder_aliases WHERE target=? OR (target>=? AND target<?) OR alias=? OR (alias>=? AND alias<?)",
+                bounds + bounds)
+        }
+    }
+
+    /// Re-enable scanning for a previously ignored folder.
+    public func unignoreFolder(_ folder: String) throws {
+        try requireWrite()
+        var current = try ignoredFolders()
+        current.removeAll { $0 == folder }
+        let encoded = String(decoding: try JSONEncoder().encode(current), as: UTF8.self)
+        try db.run("INSERT OR REPLACE INTO settings VALUES('ignoredFolders',?)", [.text(encoded)])
+    }
+
     /// Detect directories added or modified externally since the last scan without walking unchanged files.
     public func changedFoldersSinceLastScan(limit: Int = 1024) throws -> [String] {
         guard !source.isCloud,
             try !reader.run("SELECT 1 FROM sqlite_master WHERE name='folder_stamp'").isEmpty
         else { return [] }
+        let ignored = try ignoredFolders()
         let rows = try reader.run("SELECT path,stamp FROM folder_stamp ORDER BY path")
         let unstamped = try reader.run(
             "SELECT f.path FROM folders f LEFT JOIN folder_stamp s ON s.path=f.path WHERE s.path IS NULL ORDER BY f.path"
@@ -227,6 +285,7 @@ extension Catalog {
         var changed = [String]()
         var seen = Set<String>()
         func add(_ folder: String) {
+            guard !Self.isIgnoredPath(folder, list: ignored) else { return }
             if seen.insert(folder).inserted { changed.append(folder) }
         }
         let topDirs = Set(
@@ -237,7 +296,9 @@ extension Catalog {
             for entry in rootEntries {
                 try Task.checkCancellation()
                 let name = entry.lastPathComponent
-                if name.hasPrefix(".") || Disk.isPackage(name) || Self.isReviewDirectory(entry, libraryID: info.libraryId) {
+                if name.hasPrefix(".") || Disk.isPackage(name) || Self.isReviewDirectory(entry, libraryID: info.libraryId)
+                    || Self.isIgnoredPath(name, list: ignored)
+                {
                     continue
                 }
                 if let vals = try? entry.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
@@ -249,6 +310,7 @@ extension Catalog {
             }
         }
         func checkDirectory(_ path: String, changedIf predicate: (Double) -> Bool) throws {
+            guard !Self.isIgnoredPath(path, list: ignored) else { return }
             try Task.checkCancellation()
             if let url = try? Disk.child(root, path),
                 let live = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?
@@ -299,13 +361,14 @@ extension Catalog {
         try checkConnection()
         let fd = try scanLock()
         defer { if fd >= 0 { Darwin.close(fd) } }
+        let ignored = try ignoredFolders()
         let readMetadata = includeMetadata && !source.isCloud
         let input = Set(requested)
         for path in input { _ = try Disk.components(path) }
-        let scope =
-            changedOnly
-            ? input.sorted()
-            : input.filter { path in !input.contains("") && !input.contains(where: { path.hasPrefix($0 + "/") }) }
+        let filtered = input.filter { !Self.isIgnoredPath($0, list: ignored) }
+        let scope = changedOnly
+            ? filtered.sorted()
+            : filtered.filter { path in !filtered.contains("") && !filtered.contains(where: { path.hasPrefix($0 + "/") }) }
                 .sorted()
         let job = try db.transaction { () -> Row in
             if rebuild { try db.script("DELETE FROM scan_queue; DELETE FROM scan_cursor; DELETE FROM scan_job;") }
@@ -438,8 +501,12 @@ extension Catalog {
                 try check()
                 let path = row[0].string
                 let priority = row[1].integer
+                if Self.isIgnoredPath(path, list: ignored) {
+                    try db.run("DELETE FROM scan_queue WHERE path=?", [.text(path)])
+                    continue
+                }
                 let inv: DirectoryInventory
-                do { inv = try DirectoryInventory.read(self, path: path) } catch {
+                do { inv = try DirectoryInventory.read(self, path: path, ignored: ignored) } catch {
                     try checkConnection()
                     warnings += 1
                     try db.transaction {

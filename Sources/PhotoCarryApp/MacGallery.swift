@@ -8,7 +8,7 @@
     private final class PhotoGridView: NSCollectionView {
         var openItem: ((IndexPath) -> Void)?
         var inspectItem: ((IndexPath) -> Void)?
-        var markItem: ((IndexPath, ReviewAction) -> Void)?
+        var markItems: (([IndexPath], ReviewAction) -> Void)?
         var revealItem: ((IndexPath) -> Void)?
         var itemForIndex: ((IndexPath) -> Asset?)?
         var canEdit = false
@@ -54,12 +54,18 @@
         }
         override func mouseDown(with event: NSEvent) {
             interaction &+= 1
+            window?.makeFirstResponder(self)
             let point = convert(event.locationInWindow, from: nil)
             guard let index = cell(at: point) else {
                 super.mouseDown(with: event)
                 return
             }
-            window?.makeFirstResponder(self)
+            let modifiers = event.modifierFlags.intersection([.command, .shift])
+            if !modifiers.isEmpty {
+                pressed = nil
+                super.mouseDown(with: event)
+                return
+            }
             selectionIndexPaths = [index]
             pressed = index
             origin = event.locationInWindow
@@ -81,20 +87,21 @@
         }
         override func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation { .copy }
         override func keyDown(with event: NSEvent) {
-            let selected = selectionIndexPaths.first
+            let active = Array(selectionIndexPaths).sorted()
+            let selected = active.first
                 ?? (numberOfItems(inSection: 0) > 0 ? IndexPath(item: 0, section: 0) : nil)
             if [36, 76, 49].contains(event.keyCode), let index = selected {
                 openItem?(index)
-            } else if [51, 117].contains(event.keyCode), let index = selectionIndexPaths.first, canEdit {
-                markItem?(index, .pending)
+            } else if [51, 117].contains(event.keyCode), !active.isEmpty, canEdit {
+                markItems?(active, .pending)
             } else if !event.modifierFlags.contains(.command), let chars = event.charactersIgnoringModifiers?.lowercased(),
-                let index = selectionIndexPaths.first
+                !active.isEmpty
             {
                 switch chars {
-                case "i": inspectItem?(index)
-                case "f" where canEdit: markItem?(index, .favorite)
-                case "k" where canEdit: markItem?(index, .keep)
-                case "d" where canEdit: markItem?(index, .pending)
+                case "i": inspectItem?(active[0])
+                case "f" where canEdit: markItems?(active, .favorite)
+                case "k" where canEdit: markItems?(active, .keep)
+                case "d" where canEdit: markItems?(active, .pending)
                 default: super.keyDown(with: event)
                 }
             } else {
@@ -103,39 +110,54 @@
         }
         override func menu(for event: NSEvent) -> NSMenu? {
             let point = convert(event.locationInWindow, from: nil)
-            guard let index = cell(at: point), let asset = itemForIndex?(index) else { return nil }
+            guard let index = cell(at: point), let clickedAsset = itemForIndex?(index) else { return nil }
             window?.makeFirstResponder(self)
-            selectionIndexPaths = [index]
+            if !selectionIndexPaths.contains(index) {
+                selectionIndexPaths = [index]
+            }
+            let active = Array(selectionIndexPaths).sorted()
+            let targets = active.compactMap { itemForIndex?($0) }.filter { !$0.missing }
+            let multi = active.count > 1
             let menu = NSMenu()
-            func add(_ title: String, _ action: Selector) {
+            func add(_ title: String, _ action: Selector, _ payload: Any) {
                 let entry = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
                 entry.target = self
-                entry.representedObject = index
+                entry.representedObject = payload
             }
-            add("打开预览", #selector(menuOpen(_:)))
-            add("查看关系与详细信息", #selector(menuInspect(_:)))
-            if canEdit && !asset.missing {
+            add("打开预览", #selector(menuOpen(_:)), index)
+            add("查看关系与详细信息", #selector(menuInspect(_:)), index)
+            if canEdit && !targets.isEmpty {
                 menu.addItem(.separator())
-                add(asset.favorite ? "取消收藏" : "收藏", #selector(menuFavorite(_:)))
-                add(asset.review == "pending" ? "移出待删除" : "标为待删除", #selector(menuPending(_:)))
-                add("标为保留", #selector(menuKeep(_:)))
+                let countNote = multi ? " (\(targets.count) 项)" : ""
+                let allFav = targets.allSatisfy(\.favorite)
+                add((allFav ? "取消收藏" : "收藏") + countNote, #selector(menuFavorite(_:)), active)
+                let allPending = targets.allSatisfy { $0.review == "pending" }
+                add((allPending ? "移出待删除" : "标为待删除") + countNote, #selector(menuPending(_:)), active)
+                add("标为保留" + countNote, #selector(menuKeep(_:)), active)
             }
-            if !asset.missing {
+            if !clickedAsset.missing {
                 menu.addItem(.separator())
-                add("在 Finder 中显示原件", #selector(menuReveal(_:)))
+                add("在 Finder 中显示原件", #selector(menuReveal(_:)), index)
             }
             return menu
         }
         @objc private func menuOpen(_ sender: NSMenuItem) { if let i = sender.representedObject as? IndexPath { openItem?(i) } }
         @objc private func menuInspect(_ sender: NSMenuItem) { if let i = sender.representedObject as? IndexPath { inspectItem?(i) } }
-        @objc private func menuFavorite(_ sender: NSMenuItem) { if let i = sender.representedObject as? IndexPath { markItem?(i, .favorite) } }
+        @objc private func menuFavorite(_ sender: NSMenuItem) { if let list = sender.representedObject as? [IndexPath] { markItems?(list, .favorite) } }
         @objc private func menuPending(_ sender: NSMenuItem) {
-            guard let i = sender.representedObject as? IndexPath, let asset = itemForIndex?(i) else { return }
-            markItem?(i, asset.review == "pending" ? .restore : .pending)
+            guard let list = sender.representedObject as? [IndexPath] else { return }
+            let assets = list.compactMap { itemForIndex?($0) }.filter { !$0.missing }
+            let action: ReviewAction = assets.allSatisfy { $0.review == "pending" } ? .restore : .pending
+            markItems?(list, action)
         }
-        @objc private func menuKeep(_ sender: NSMenuItem) { if let i = sender.representedObject as? IndexPath { markItem?(i, .keep) } }
+        @objc private func menuKeep(_ sender: NSMenuItem) { if let list = sender.representedObject as? [IndexPath] { markItems?(list, .keep) } }
         @objc private func menuReveal(_ sender: NSMenuItem) { if let i = sender.representedObject as? IndexPath { revealItem?(i) } }
+        var onSelectAll: (() -> Void)?
         override func magnify(with event: NSEvent) { zoom?(event.magnification) }
+        override func selectAll(_ sender: Any?) {
+            super.selectAll(sender)
+            onSelectAll?()
+        }
     }
 
     private final class TileCanvas: NSView {
@@ -205,7 +227,7 @@
             grid.openDirectory = { [weak model] urls in model?.openDroppedDirectory(urls) ?? false }
             grid.backgroundColors = [.clear]
             grid.isSelectable = true
-            grid.allowsMultipleSelection = false
+            grid.allowsMultipleSelection = true
             grid.dataSource = c
             grid.delegate = c
             grid.register(PhotoTile.self, forItemWithIdentifier: PhotoTile.reuseID)
@@ -218,9 +240,10 @@
                 c.model.view(c.rows[index.item])
                 c.model.showInfo = true
             }
-            grid.markItem = { [weak c] index, action in
-                guard let c, c.rows.indices.contains(index.item) else { return }
-                c.model.quickMark(c.rows[index.item], action)
+            grid.markItems = { [weak c] indexes, action in
+                guard let c else { return }
+                let assets = indexes.compactMap { c.rows.indices.contains($0.item) ? c.rows[$0.item] : nil }
+                c.model.quickMark(assets, action)
             }
             grid.revealItem = { [weak c] index in
                 guard let c, c.rows.indices.contains(index.item), !c.rows[index.item].missing,
@@ -241,6 +264,10 @@
                 guard let model else { return }
                 model.density = min(250, max(76, model.density * (1 + scale)))
                 model.persist()
+            }
+            grid.onSelectAll = { [weak c] in
+                guard let c else { return }
+                c.syncMultiSelection(c.grid, added: [])
             }
             let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: max(1, width), height: 400))
             scroll.drawsBackground = false
@@ -266,8 +293,9 @@
                 c.layout.invalidateLayout()
             }
             c.updating = true
+            var sameIDs = true
             if c.rows != model.media {
-                let sameIDs = c.rows.elementsEqual(model.media) { $0.id == $1.id }
+                sameIDs = c.rows.elementsEqual(model.media) { $0.id == $1.id }
                 c.rows = model.media
                 if sameIDs {
                     for item in c.grid.visibleItems() {
@@ -284,7 +312,10 @@
             }
             let selected = model.selectedID.flatMap { id in c.rows.firstIndex { $0.id == id } }
             let indexes = Set(selected.map { [IndexPath(item: $0, section: 0)] } ?? [])
-            if c.grid.selectionIndexPaths != indexes { c.grid.selectionIndexPaths = indexes }
+            let currentIDs = Set(c.grid.selectionIndexPaths.compactMap { $0.item < c.rows.count ? c.rows[$0.item].id : nil })
+            if c.grid.selectionIndexPaths.count <= 1 || !sameIDs || (model.selectedID != nil && !currentIDs.contains(model.selectedID!)) {
+                if c.grid.selectionIndexPaths != indexes { c.grid.selectionIndexPaths = indexes }
+            }
             c.updating = false
             if c.request != model.scrollRequest {
                 c.request = model.scrollRequest
@@ -344,8 +375,21 @@
                 return tile
             }
             func collectionView(_ cv: NSCollectionView, didSelectItemsAt paths: Set<IndexPath>) {
-                guard !updating, let i = paths.first?.item, rows.indices.contains(i) else { return }
-                model.selectedID = rows[i].id
+                guard !updating else { return }
+                syncMultiSelection(cv, added: paths)
+            }
+            func collectionView(_ cv: NSCollectionView, didDeselectItemsAt paths: Set<IndexPath>) {
+                guard !updating else { return }
+                syncMultiSelection(cv, added: [])
+            }
+            func syncMultiSelection(_ cv: NSCollectionView, added: Set<IndexPath>) {
+                let valid = cv.selectionIndexPaths.filter { rows.indices.contains($0.item) }
+                model.multiSelectedCount = valid.count
+                if let pick = added.sorted().first(where: { rows.indices.contains($0.item) }) ?? valid.sorted().first {
+                    model.selectedID = rows[pick.item].id
+                } else {
+                    model.selectedID = nil
+                }
                 model.persist()
             }
             @objc func scrolled() {

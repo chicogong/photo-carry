@@ -32,6 +32,18 @@ struct PreferencesView: View {
                             .accessibilityIdentifier("share-export")
                     }
                 }
+                if !model.ignoredFolders.isEmpty {
+                    Section("已忽略文件夹") {
+                        ForEach(model.ignoredFolders, id: \.self) { folder in
+                            HStack {
+                                Text(folder).lineLimit(1).truncationMode(.middle)
+                                Spacer()
+                                Button("恢复扫描") { model.unignoreFolder(folder) }
+                                    .disabled(!model.canEdit || model.scanning)
+                            }
+                        }
+                    }
+                }
             }
         }.formStyle(.grouped)
         #if os(macOS)

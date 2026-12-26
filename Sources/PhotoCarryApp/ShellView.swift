@@ -204,11 +204,23 @@ private struct LibraryMenu: View {
 #if os(macOS)
 struct SidePanel: View {
     @ObservedObject var model: LibraryModel
+    @Environment(\.openWindow) private var openWindow
     var body: some View {
         if let cat = model.catalog {
             FolderOutline(
                 model: model, catalog: cat, revision: model.revision, selection: model.selection,
-                collections: model.collections, shelfCounts: model.shelfCounts
+                collections: model.collections, shelfCounts: model.shelfCounts, folderCounts: model.folderCounts,
+                openInWindow: { col, folder in
+                    let scope = LibraryWindowScope(
+                        rootPath: cat.root.path,
+                        shelf: .all,
+                        folder: col?.kind == .album ? nil : (folder ?? col?.targetPath),
+                        album: col?.kind == .album ? col?.targetPath : nil,
+                        includeSubfolders: true,
+                        title: col?.title ?? folder.map { ($0 as NSString).lastPathComponent } ?? cat.info.libraryName
+                    )
+                    openWindow(value: scope)
+                }
             )
                 .id(cat.info.libraryId)
                 .safeAreaInset(edge: .bottom, spacing: 0) {

@@ -117,6 +117,7 @@ public final class Catalog: @unchecked Sendable {
     let linkDB: Database
     let reader: Database
     let hasMediaTotals: Bool
+    let hasSizeIndex: Bool
     let management: URL
     private let scopedURL: URL
     private let scoped: Bool
@@ -187,6 +188,7 @@ public final class Catalog: @unchecked Sendable {
         if !readOnly || transient { try db.script("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;") }
         if !readOnly || transient {
             try db.script("CREATE INDEX IF NOT EXISTS export_reserved_path ON export_jobs(path COLLATE NOCASE)")
+            try db.script("CREATE INDEX IF NOT EXISTS asset_size ON assets(size DESC, path) WHERE owner IS NULL AND kind!='sidecar' AND missing=0")
             let tables = try db.run(
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('file_probe','folder_stamp','scan_cursor')"
             )[0][0].integer
@@ -203,6 +205,7 @@ public final class Catalog: @unchecked Sendable {
             }
         }
         hasMediaTotals = try Self.prepareMediaTotals(db, writable: !readOnly || transient)
+        hasSizeIndex = try !db.run("SELECT 1 FROM sqlite_master WHERE type='index' AND name='asset_size'").isEmpty
         reader = (readOnly || transient) ? db : try Database(dbURL.path)
         statistics = transient ? db : try Database(dbURL.path, readOnly: readOnly)
         if !transient {

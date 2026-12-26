@@ -10,9 +10,13 @@ enum GalleryLayout {
 
 struct GalleryView: View {
     @ObservedObject var model: LibraryModel
+    #if os(macOS)
+    @Environment(\.openWindow) private var openWindow
+    #endif
     @ViewState private var showTimeline = false
     @ViewState private var months: [String]?
     @ViewState private var reviewOriginals = false
+    @ViewState private var missingCleanup = false
     @ViewState private var restorePrompt = false
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -43,7 +47,7 @@ struct GalleryView: View {
                     PhoneGrid(model: model).id(model.selection.key + "-\(model.offset)")
                 }
             #endif
-            if model.scanning || model.paused || !model.notice.isEmpty || model.total > model.pageSize || model.catalog?.readOnly == true || model.lastExport != nil || gridReceipt != nil {
+            if model.scanning || model.paused || !model.notice.isEmpty || model.total > model.pageSize || model.catalog?.readOnly == true || model.lastExport != nil || gridReceipt != nil || model.multiSelectedCount >= 2 {
             HStack(spacing: 7) {
                 if model.scanning {
                     ProgressView().controlSize(.mini)
@@ -58,7 +62,12 @@ struct GalleryView: View {
                         if model.canUndo { Button("撤销") { model.undo() }.buttonStyle(.borderless).phoneTapTarget() }
                     } else { statusText }
                     #else
-                    statusText
+                    if model.multiSelectedCount >= 2 {
+                        Text("已选中 \(model.multiSelectedCount.formatted()) 项（D 待删除 · F 收藏 · K 保留）")
+                            .lineLimit(1).foregroundStyle(.primary)
+                    } else {
+                        statusText
+                    }
                     #endif
                     if model.paused { Button("继续") { model.startScan() }.buttonStyle(.borderless) }
                 }
@@ -75,7 +84,9 @@ struct GalleryView: View {
                     } label: {
                         Image(systemName: "chevron.left").phoneTapTarget()
                     }.disabled(model.offset == 0)
-                    Text("\(model.offset/model.pageSize+1) / \((model.total+model.pageSize-1)/model.pageSize)")
+                    let pageNumber = model.offset / model.pageSize + 1
+                    let pageTotal = (model.total + model.pageSize - 1) / model.pageSize
+                    Text("\(pageNumber) / \(pageTotal)")
                         .monospacedDigit()
                     Button {
                         model.go(1)
@@ -101,6 +112,10 @@ struct GalleryView: View {
                         Button { reviewOriginals = true } label: { Label("核对待删除原件", systemImage: "checklist") }
                             .help("核对每个文件夹的清单，在 Finder 中选中真正的原件")
                     }
+                    if model.selection.shelf == .missing && model.total > 0 {
+                        Button { missingCleanup = true } label: { Label("清理缺失记录", systemImage: "tray.and.arrow.up") }
+                            .help("按目录查看并移除已确认删除的缺失索引记录，不会修改磁盘文件")
+                    }
                     if model.selection.folder?.isEmpty == false {
                         Button { model.toggleIncludeSubfolders() } label: {
                             Label(
@@ -109,6 +124,20 @@ struct GalleryView: View {
                         }
                         .help(model.selection.includeSubfolders ? "当前包含子文件夹，点击切换为仅看当前层文件" : "当前仅看本层文件，点击切换为包含子文件夹")
                     }
+                    Button {
+                        if let cat = model.catalog {
+                            let scope = LibraryWindowScope(
+                                rootPath: cat.root.path,
+                                shelf: model.selection.shelf,
+                                folder: model.selection.folder,
+                                album: model.selection.album,
+                                includeSubfolders: model.selection.includeSubfolders,
+                                title: model.title
+                            )
+                            openWindow(value: scope)
+                        }
+                    } label: { Label("新窗口对比", systemImage: "macwindow.badge.plus") }
+                    .help("在独立只读窗口打开当前位置以便对比核查")
                     Button {
                         if reviewShelf { model.showReviewFolder(model.selection.shelf) }
                         else { model.showFolder(model.selection.folder) }
@@ -125,7 +154,14 @@ struct GalleryView: View {
         }
         #if os(macOS)
         .sheet(isPresented: $reviewOriginals) {
-            if let cat = model.catalog { PendingReview(catalog: cat) }
+            if let cat = model.catalog {
+                PendingReview(catalog: cat) {
+                    model.refreshSidebarMeta(in: cat, inspectChanges: false)
+                }
+            }
+        }
+        .sheet(isPresented: $missingCleanup) {
+            MissingCleanupSheet(model: model)
         }
         #endif
         .confirmationDialog("恢复所有待删除标记？", isPresented: $restorePrompt) {
@@ -218,6 +254,11 @@ struct GalleryView: View {
                 model.writeAction("已保存 ", afterScan: true) { try $0.exportManifest(pendingOnly: true) }
             }.disabled(!model.canEdit)
             Divider()
+        } else if model.catalog?.source.isCloud != true {
+            #if os(macOS)
+            Button("检查失效快捷链接…") { reviewOriginals = true }
+            Divider()
+            #endif
         }
         Picker(
             "排序",
@@ -348,6 +389,13 @@ struct ThumbnailCell: View, Equatable {
                 if !item.review.isEmpty {
                     Image(systemName: item.review == "pending" ? "tray.fill" : "checkmark.circle.fill")
                 }
+                if item.size >= 50 * 1024 * 1024 {
+                    Text(ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file))
+                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 4))
+                }
             }.font(.caption2.bold()).foregroundStyle(.white).shadow(radius: 2).padding(6)
         }.clipped().overlay {
             if selected { Rectangle().strokeBorder(.tint, lineWidth: 3) }
@@ -370,5 +418,75 @@ struct ThumbnailCell: View, Equatable {
         return image.cropping(to: CGRect(x: (image.width - side) / 2, y: (image.height - side) / 2,
             width: side, height: side)) ?? image
     }
-
 }
+
+#if os(macOS)
+private struct MissingCleanupSheet: View {
+    @ObservedObject var model: LibraryModel
+    @Environment(\.dismiss) private var dismiss
+    @ViewState private var groups: [(folder: String, count: Int, bytes: Int64)]?
+    @ViewState private var confirmAll = false
+    @ViewState private var purging = false
+    @ViewState private var revision = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("清理缺失原件的索引记录").font(.title2.bold())
+            Text("若之前已在外部整理或清除了部分目录，可在此批量移除过期的「原件缺失」索引记录。此操作只清理 SQLite 索引，不会修改硬盘上的任何文件。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if let groups, groups.isEmpty {
+                ContentUnavailableView("没有缺失原件的索引记录", systemImage: "checkmark.circle")
+            } else if let groups {
+                List {
+                    ForEach(groups, id: \.folder) { g in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(g.folder.isEmpty ? "图库根目录" : g.folder).lineLimit(1).truncationMode(.middle)
+                                Text("\(g.count.formatted()) 项 · \(ByteCountFormatter.string(fromByteCount: g.bytes, countStyle: .file))")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("清理此目录") {
+                                Task {
+                                    purging = true
+                                    _ = await model.purgeMissingEntries(in: g.folder)
+                                    revision += 1
+                                    purging = false
+                                }
+                            }.disabled(!model.canEdit || purging)
+                        }
+                    }
+                }.listStyle(.inset)
+            } else {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            HStack {
+                if let groups, !groups.isEmpty {
+                    Button("清理全部缺失记录…", role: .destructive) { confirmAll = true }.disabled(!model.canEdit || purging)
+                }
+                Spacer()
+                Button("完成") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 500, idealWidth: 600, minHeight: 360, idealHeight: 460)
+        .confirmationDialog("确认清理全部缺失原件的索引记录？", isPresented: $confirmAll) {
+            Button("仅从索引移除", role: .destructive) {
+                Task {
+                    purging = true
+                    _ = await model.purgeMissingEntries(in: nil)
+                    revision += 1
+                    purging = false
+                }
+            }
+        } message: {
+            Text("仅删除「原件缺失」记录，如果未来文件恢复到原目录，刷新索引即可重新扫描回来。")
+        }
+        .task(id: revision) {
+            guard let cat = model.catalog else { groups = []; return }
+            let loaded = try? await offMain { try cat.missingFolderSummary() }
+            if !Task.isCancelled { groups = loaded ?? [] }
+        }
+    }
+}
+#endif
